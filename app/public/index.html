@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CleanerAI — сканер и агент удаления</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <div class="logo">◈</div>
+    <div>
+      <h1>CleanerAI</h1>
+      <p>Сканируй диск, отмечай лишнее — удаляет агент, а не слепой скрипт</p>
+    </div>
+  </div>
+  <div class="top-right">
+    <span id="adminBadge" class="badge">…</span>
+    <button id="elevateBtn" class="ghost" title="Перезапустить сервер с правами администратора">Запустить от админа</button>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <section class="drives" id="drives"></section>
+
+  <section class="agent-panel" id="agentPanel">
+    <div class="agent-avatar" id="agentAvatar">🤖</div>
+    <div class="agent-text">
+      <b id="agentTitle">Агент</b>
+      <span id="agentMsg">Проверяю статус…</span>
+    </div>
+    <div class="agent-actions">
+      <button id="agentStartBtn" class="small">Запустить агента</button>
+      <button id="agentAdminBtn" class="small">Агент от админа</button>
+    </div>
+  </section>
+
+  <section class="toolbar">
+    <button id="scanBtn" class="primary">Сканировать диск</button>
+    <label class="field">Глубина
+      <select id="depth">
+        <option value="2">2 уровня</option>
+        <option value="3">3 уровня</option>
+        <option value="4" selected>4 уровня</option>
+        <option value="5">5 уровней</option>
+        <option value="6">6 уровней</option>
+      </select>
+    </label>
+    <label class="check"><input id="includeSystem" type="checkbox"> Системные папки</label>
+    <input id="search" class="search" type="search" placeholder="Поиск по названию или пути…">
+    <select id="minSize" class="field" title="Скрыть мелкие пункты">
+      <option value="0">Любой размер</option>
+      <option value="1048576">от 1 МБ</option>
+      <option value="10485760">от 10 МБ</option>
+      <option value="104857600">от 100 МБ</option>
+      <option value="1073741824">от 1 ГБ</option>
+    </select>
+  </section>
+
+  <section id="scanbar" class="scanbar hidden">
+    <div class="scanbar-top">
+      <span id="scanTitle">Сканирование…</span>
+      <button id="cancelScanBtn" class="small ghost">Отменить</button>
+    </div>
+    <div class="progress"><i id="scanBar"></i></div>
+    <div class="scan-current" id="scanCurrent"></div>
+  </section>
+
+  <section class="presets" id="presets">
+    <button class="small" data-preset="safe">Только безопасное</button>
+    <button class="small" data-preset="big">Крупнее 1 ГБ</button>
+    <button class="small" data-preset="empty">Пустые папки</button>
+    <button class="small ghost" data-preset="clear">Сбросить выбор</button>
+  </section>
+
+  <div id="statusLine" class="status-line"></div>
+
+  <section id="viewport">
+    <div id="groups"></div>
+    <div id="emptyState" class="empty hidden">
+      <div class="empty-icon">🪐</div>
+      <p>Выбери диск сверху и нажми «Сканировать диск».</p>
+      <p class="muted">Дерево покажет папки и крупные файлы с точными размерами.</p>
+    </div>
+  </section>
+
+  <section class="sysactions">
+    <details>
+      <summary>Быстрые действия Windows <span class="muted">(корзина, Temp, hiberfil.sys, кэш обновлений)</span></summary>
+      <div id="actions" class="actions"></div>
+    </details>
+  </section>
+
+  <section class="history" id="historySection">
+    <details>
+      <summary>История заявок</summary>
+      <div id="history" class="history-list"></div>
+    </details>
+  </section>
+</main>
+
+<footer id="bottomBar" class="bottom hidden">
+  <div class="sel">
+    <b id="selSize">0 Б</b>
+    <span id="selCount">0 позиций</span>
+  </div>
+  <div class="target">
+    <label>Цель, ГБ <input id="target" type="number" min="0" step="1" placeholder="—"></label>
+    <div class="progress small"><i id="targetBar"></i></div>
+    <span id="targetText" class="muted"></span>
+  </div>
+  <button id="deleteBtn" class="danger" disabled>Передать агенту на удаление</button>
+</footer>
+
+<div id="modalRoot"></div>
+<div id="toast" class="toast"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

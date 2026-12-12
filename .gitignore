@@ -1,0 +1,20 @@
+# runtime data of the local agent queue
+app/data/
+data/
+
+# logs and local run artifacts
+*.log
+.dev-server.*
+.dev2.*
+
+# dependencies (the app itself has none)
+node_modules/
+
+# OS junk
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# local test fixtures
+test-fixtures/
+dc-demo-test/

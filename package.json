@@ -1,0 +1,33 @@
+{
+  "name": "cleaner-ai",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CleanerAI — визуальный сканер дисков и безопасная чистка с агентом удаления",
+  "main": "app/server.js",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ThodProd/cleaner-ai.git"
+  },
+  "homepage": "https://github.com/ThodProd/cleaner-ai#readme",
+  "bugs": {
+    "url": "https://github.com/ThodProd/cleaner-ai/issues"
+  },
+  "scripts": {
+    "start": "node app/server.js --open",
+    "start:admin": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-admin.ps1",
+    "agent": "node app/agent-worker.js",
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=18.15"
+  },
+  "keywords": [
+    "cleaner-ai",
+    "disk-cleaner",
+    "disk-space",
+    "windows",
+    "agent",
+    "local-first"
+  ],
+  "license": "MIT"
+}
