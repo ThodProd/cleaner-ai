@@ -20,6 +20,9 @@ const path = require('path');
 const fsp = require('fs').promises;
 const { scanRoot } = require('./scanner');
 const { AI_EXT, INSTALLER_EXT, MEDIA_EXT, ARCHIVE_EXT, CACHE_SEGMENTS } = require('./categorize');
+const { protectionReason } = require('./safety');
+
+const APP_ROOT = path.resolve(__dirname, '..', '..');
 
 const MB = 1024 * 1024;
 const GB = 1024 * MB;
@@ -78,6 +81,101 @@ const DEV_JUNK = new Set([
 
 const MEDIA_DIRS = new Set(['videos', 'video', 'movies', 'music', 'photos', 'pictures', 'media']);
 
+// Folders a user keeps portable programs in. They are shown as their own
+// category so that nothing on the disk stays invisible.
+const APP_DIR_NAMES = new Set([
+  'programs',
+  'programms',
+  'program',
+  'portable',
+  'portable apps',
+  'apps',
+  'applications',
+  'tools',
+  'software',
+  'soft',
+  'utilities',
+  'utils'
+]);
+
+// Launcher containers stay out of "other": their games are already separate
+// items, and the whole Steam/Epic folder must never be offered as one piece.
+const CONTAINER_NAMES = new Set([
+  'steam',
+  'steamlibrary',
+  'steam library',
+  'steamapps',
+  'epic games',
+  'gog games',
+  'games',
+  'game',
+  'riot games',
+  'origin games',
+  'ea games',
+  'ubisoft',
+  'ubisoft game launcher'
+]);
+
+// Recognising a game/repack installed outside Steam/Epic/GOG. A torrent game
+// often has an exe plus .pak/.bin data; without this pass each big file would
+// be shown as a separate installer/media item and the game would be split.
+const GAME_MARKER_FILES = new Set([
+  'steam_api.dll',
+  'steam_api64.dll',
+  'steam_appid.txt',
+  'unityplayer.dll',
+  'ue4game.exe',
+  'ue5game.exe'
+]);
+const GAME_MARKER_DIRS = new Set(['engine', 'content', 'binaries', 'win64', 'win32']);
+const GAME_DATA_EXT = new Set(['.pak', '.uasset', '.umap', '.assets', '.bundle', '.big', '.vpk', '.wad', '.bsa', '.ba2']);
+const REPACK_EXE = new Set(['setup.exe', 'install.exe', 'installer.exe', 'autorun.exe']);
+const REPACK_DATA_EXT = new Set(['.bin', '.cab', '.dat', '.iso', '.mdf', '.nrg', '.wim', '.001']);
+
+function hasAny(set, names) {
+  return names.some((n) => set.has(n));
+}
+
+async function inspectFolder(dir) {
+  const entries = await fsp.readdir(dir, { withFileTypes: true });
+  const dirs = new Set();
+  const files = new Set();
+  const exts = new Set();
+  let exe = false;
+  let dlls = 0;
+  for (const e of entries) {
+    const name = lower(e.name);
+    if (e.isDirectory()) {
+      dirs.add(name);
+      continue;
+    }
+    if (!e.isFile()) continue;
+    files.add(name);
+    const ext = extOf(e.name);
+    exts.add(ext);
+    if (ext === '.exe') exe = true;
+    if (ext === '.dll') dlls++;
+  }
+  return { dirs, files, exts, exe, dlls };
+}
+
+/** Classify a folder as one whole game, repack or portable app. */
+function classifyFolder(info) {
+  if (hasAny(info.files, [...GAME_MARKER_FILES])) return 'game';
+  const gameData = hasAny(info.exts, [...GAME_DATA_EXT]);
+  const engineish =
+    (info.dirs.has('engine') && info.dirs.has('content')) ||
+    (info.dirs.has('binaries') && (info.dirs.has('content') || info.dirs.has('win64') || info.dirs.has('win32') || info.exe));
+  if (gameData || engineish) return 'game';
+
+  if (hasAny(info.files, [...REPACK_EXE]) && hasAny(info.exts, [...REPACK_DATA_EXT])) return 'repack';
+  if (info.exe && (info.dlls >= 2 || info.dirs.has('data') || info.dirs.has('assets') || info.dirs.has('mods'))) {
+    return 'folder';
+  }
+  return null;
+}
+
+
 const GROUPS = {
   games: {
     title: 'Игры — по одной',
@@ -93,6 +191,11 @@ const GROUPS = {
     title: 'Сборочный мусор в проектах',
     icon: '🧱',
     desc: 'node_modules, dist, build, target и подобное. Пересоздаётся сборкой — исходники не трогаем.'
+  },
+  apps: {
+    title: 'Программы и портативные приложения',
+    icon: '🧩',
+    desc: 'Папки с программами (Programs, Portable, Tools). Агент не трогает их без вашего выбора.'
   },
   cache: {
     title: 'Кэши и временные данные',
@@ -123,6 +226,11 @@ const GROUPS = {
     title: 'Системные файлы',
     icon: '⚙️',
     desc: 'Защищены. Удаляются только через настройки Windows или быстрые действия.'
+  },
+  other: {
+    title: 'Остальные папки',
+    icon: '📁',
+    desc: 'Всё, что не попало в известные категории. Ничего не скрыто: папку можно открыть и уточнить промптом.'
   }
 };
 
@@ -285,6 +393,50 @@ async function analyze(root, opts = {}) {
     }
   }
 
+  // --- games and repacks outside launchers ------------------------------
+  // D:\Torrent\SomeGame or a portable repack is one item, not a pile of
+  // .pak/.bin/.iso files. The folder claims its subtree, so later passes do
+  // not split it into installers/media/heavy pieces.
+  onProgress(82, 'Агент распознаёт игры и репаки вне лаунчеров…');
+  let externalGameCount = 0;
+  let repackCount = 0;
+  const gameFolderCandidates = flat
+    .filter((x) => x.node.kind === 'dir' && !x.node.skipped && x.node.size >= MIN_GAME)
+    .filter((x) => x.depth <= 3)
+    .map((x) => x.node)
+    .filter((n) => !itemPaths.some((p) => lower(p) === lower(n.path)))
+    .sort((a, b) => {
+      const da = a.path.split(/[\\/]/).length;
+      const db = b.path.split(/[\\/]/).length;
+      if (da !== db) return da - db;
+      return b.size - a.size;
+    })
+    .slice(0, 250);
+
+  for (const dir of gameFolderCandidates) {
+    checkCancel();
+    if (isInsideItem(dir.path)) continue;
+    let kind = null;
+    try {
+      kind = classifyFolder(await inspectFolder(dir.path));
+    } catch {
+      continue;
+    }
+    if (!kind) continue;
+    // A parent that holds several large game folders is a collection, not one
+    // game. Do not swallow it; its children will be recognised separately.
+    const bigSubdirs = (dir.children || []).filter((c) => c.kind === 'dir' && c.size >= MIN_GAME).length;
+    if (bigSubdirs >= 3 && kind !== 'game') continue;
+
+    if (kind === 'game') {
+      if (add(dir, 'games', dir.name, 'Игра/репак вне лаунчера. Показывается одной папкой; сохранения уточните промптом.', 'review', 'игра')) externalGameCount++;
+    } else if (kind === 'repack') {
+      if (add(dir, 'installers', dir.name, 'Папка-репак с установщиком. Показывается целиком, а не отдельными файлами.', 'review', 'репак')) repackCount++;
+    } else if (dir.size >= 500 * MB) {
+      add(dir, 'heavy', dir.name, 'Крупная папка приложения. Показывается целиком, чтобы не дробить на файлы.', 'review', 'папка');
+    }
+  }
+
   // --- AI models --------------------------------------------------------
   onProgress(84, 'Агент ищет ИИ-модели…');
   for (const n of flat.map((x) => x.node)) {
@@ -395,6 +547,34 @@ async function analyze(root, opts = {}) {
     }
   }
 
+  // --- universal coverage: apps and every remaining top-level folder ----
+  // Nothing on the disk should stay invisible. Top-level folders that no
+  // category claimed are shown as one item each, and folders like "Programs"
+  // get their own category. Launcher containers are skipped on purpose.
+  onProgress(98, 'Агент добавляет остальные папки…');
+  const topDirs = tree.filter((n) => n.kind === 'dir' && !n.skipped);
+
+  for (const n of topDirs) {
+    if (!APP_DIR_NAMES.has(lower(n.name))) continue;
+    if (isInsideItem(n.path) || hasItemInside(n.path)) continue;
+    add(n, 'apps', n.name, 'Папка с программами/портативными приложениями. Показываю целиком, чтобы ничего не пропало.', 'review', 'программы');
+  }
+
+  for (const n of topDirs) {
+    if (CONTAINER_NAMES.has(lower(n.name))) continue;
+    if (isInsideItem(n.path) || hasItemInside(n.path)) continue;
+    if (itemPaths.some((p) => lower(p) === lower(n.path))) continue;
+    const reason = protectionReason(n.path, { driveRoot: root, appDir: APP_ROOT });
+    add(
+      n,
+      'other',
+      n.name,
+      reason || 'Не попало в известные категории. Папка показана целиком — уточните промптом, что внутри убрать.',
+      reason ? 'protected' : 'review',
+      reason ? 'защищено' : 'папка'
+    );
+  }
+
   // --- assemble ---------------------------------------------------------
   const byGroup = new Map();
   for (const item of candidates) {
@@ -468,9 +648,23 @@ async function analyze(root, opts = {}) {
   if (gameItems.length && groups.some((g) => g.id === 'games')) {
     notes.push(`Найдено игр/игровых папок: ${gameItems.length}. Steam целиком не предлагается — только конкретные игры.`);
   }
+  if (externalGameCount) {
+    notes.push(`Игр/репаков вне лаунчеров распознано: ${externalGameCount} — каждая показана одной папкой, без дробления на файлы.`);
+  }
+  if (repackCount) {
+    notes.push(`Папок-репаков: ${repackCount} — показаны целиком.`);
+  }
   const devItems = byGroup.get('dev') || [];
   if (devItems.length && groups.some((g) => g.id === 'dev')) {
-    notes.push(`Сборочного мусора: ${devItems.length} папок. Исходники не тронуты.`);
+    notes.push(`Сборочного мусора: ${devItems.length} папок. Только пересоздаваемые артефакты — исходники не тронуты.`);
+  }
+  const appItems = byGroup.get('apps') || [];
+  if (appItems.length) {
+    notes.push(`Папок с программами: ${appItems.length} — показаны отдельно и не удаляются без вашего выбора.`);
+  }
+  const otherItems = byGroup.get('other') || [];
+  if (otherItems.length) {
+    notes.push(`Остальных папок: ${otherItems.length} — показаны, чтобы на диске ничего не пропало.`);
   }
   if (errors) notes.push(`Не удалось прочитать объектов: ${errors} (нужны права администратора?).`);
 

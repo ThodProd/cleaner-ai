@@ -19,6 +19,7 @@
   <div class="top-right">
     <span id="adminBadge" class="badge">…</span>
     <button id="elevateBtn" class="ghost hidden" title="Перезапустить с правами администратора">Перезапустить от админа</button>
+    <button id="stopBtn" class="ghost stop-btn" title="Остановить агента и закрыть сервер">⏻ Остановить программу</button>
   </div>
 </header>
 
@@ -33,11 +34,11 @@
       <div class="hero-sub">Агент сам обойдёт диск, найдёт игры по одной, модели, кэши, сборочный мусор и тяжёлые места. Глубину и структуру он выбирает сам.</div>
     </div>
     <button id="scanBtn" class="scan-big" disabled>
-      <span class="scan-ico">⌕</span>
+      <span class="scan-ico">🔍</span>
       <span>Сканировать диск</span>
     </button>
     <div class="prompt-global">
-      <label for="globalPrompt">Промпт агенту для определённого поиска или задачи <span class="muted">— необязательно</span></label>
+      <label for="globalPrompt">🎯 Промпт агенту для определённого поиска или задачи <span class="muted">— необязательно</span></label>
       <textarea id="globalPrompt" rows="2" placeholder="Например: ищи то, что можно скачать заново; игры, исходники и личные фото не трогать"></textarea>
     </div>
   </section>
@@ -50,19 +51,19 @@
       <div class="progress small hidden" id="agentProgressWrap"><i id="agentProgress"></i></div>
     </div>
     <div class="agent-actions">
-      <button id="agentStartBtn" class="small hidden">Запустить агента</button>
-      <button id="agentAdminBtn" class="small hidden">Агент от админа</button>
-      <button id="cancelTaskBtn" class="small ghost hidden">Прервать</button>
+      <button id="agentStartBtn" class="small hidden">▶ Запустить агента</button>
+      <button id="agentAdminBtn" class="small hidden">🛡 Агент от админа</button>
+      <button id="cancelTaskBtn" class="small ghost hidden">■ Прервать</button>
     </div>
   </section>
 
   <section class="results-toolbar" id="resultsToolbar">
     <div class="result-summary" id="resultSummary">Выберите диск и нажмите «Сканировать диск»</div>
     <div class="result-tools">
-      <button class="small ghost" data-preset="safe" title="Кэши, пустые папки и явно безопасные пункты">Безопасное</button>
-      <button class="small ghost" data-preset="big" title="Всё крупнее 1 ГБ">Крупнее 1 ГБ</button>
-      <button class="small ghost" data-preset="clear">Сбросить</button>
-      <input id="search" class="search" type="search" placeholder="Поиск…">
+      <button class="small ghost" data-preset="safe" title="Кэши, пустые папки и явно безопасные пункты">🛡 Безопасное</button>
+      <button class="small ghost" data-preset="big" title="Всё крупнее 1 ГБ">📦 Крупнее 1 ГБ</button>
+      <button class="small ghost" data-preset="clear">↺ Сбросить</button>
+      <input id="search" class="search" type="search" placeholder="🔍 Поиск…">
     </div>
   </section>
 
@@ -79,7 +80,7 @@
 
   <section class="handoff hidden" id="handoff">
     <div class="handoff-head">
-      <b>Задача передана ИИ-агенту</b>
+      <b>🤖 Задача передана ИИ-агенту</b>
       <button class="small ghost" id="handoffHide">Скрыть</button>
     </div>
     <div class="handoff-body" id="handoffBody"></div>
@@ -91,14 +92,14 @@
 
   <section class="sysactions">
     <details>
-      <summary>Быстрые действия Windows <span class="muted">(корзина, Temp, hiberfil.sys, кэш обновлений)</span></summary>
+      <summary>⚡ Быстрые действия Windows <span class="muted">(корзина, Temp, hiberfil.sys, кэш обновлений)</span></summary>
       <div id="actions" class="actions"></div>
     </details>
   </section>
 
   <section class="history" id="historySection">
     <details>
-      <summary>История задач агента</summary>
+      <summary>🕘 История задач агента</summary>
       <div id="history" class="history-list"></div>
     </details>
   </section>
@@ -111,11 +112,11 @@
   </div>
   <div class="sel-prompts" id="selPrompts"></div>
   <label class="apply-prompt" title="Если написать здесь задачу, кнопка «Применить» выполнит её, а не удалит выбранное">
-    <span>Промпт к «Применить»</span>
+    <span>✍ Промпт к «Применить»</span>
     <textarea id="applyPrompt" rows="1" placeholder="Например: объедини эти две папки в одну или удали только лишнее"></textarea>
   </label>
   <div class="action-buttons">
-    <button id="applyBtn" class="primary" disabled>Применить</button>
+    <button id="applyBtn" class="primary" disabled>✔ Применить</button>
   </div>
 </footer>
 

@@ -104,6 +104,83 @@ function readBody(req, limit = 4 * 1024 * 1024) {
   });
 }
 
+/* ------------------------------ open path ---------------------------- */
+
+/**
+ * Opens a path in the system file manager. Read-only: it never touches files,
+ * so it deliberately skips the delete protection rules. The path only has to
+ * exist and be absolute.
+ */
+async function openInFileManager(res, target) {
+  if (!target || typeof target !== 'string') {
+    return sendJson(res, 400, { ok: false, error: 'Нет пути' });
+  }
+  if (!path.isAbsolute(target)) {
+    return sendJson(res, 400, { ok: false, error: 'Нужен абсолютный путь' });
+  }
+  let stats;
+  try {
+    stats = await fsp.stat(target);
+  } catch {
+    return sendJson(res, 404, { ok: false, error: 'Путь не найден' });
+  }
+  const isDir = stats.isDirectory();
+  try {
+    if (process.platform === 'win32') {
+      const args = isDir ? [target] : ['/select,' + target];
+      spawn('explorer.exe', args, { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
+      spawn(cmd, [isDir ? target : path.dirname(target)], { detached: true, stdio: 'ignore' }).unref();
+    }
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, error: 'Не удалось открыть: ' + err.message });
+  }
+  return sendJson(res, 200, {
+    ok: true,
+    message: isDir ? 'Открыл папку в проводнике' : 'Открыл папку с файлом',
+    path: target
+  });
+}
+
+/* ------------------------------ shutdown ----------------------------- */
+
+/**
+ * Stops the agent and closes tasks that would otherwise wait forever.
+ * The HTTP server itself is closed after the response is flushed.
+ */
+async function shutdownApp() {
+  // Stop the worker so it does not keep polling the task queue.
+  try {
+    const status = await tasks.readStatus();
+    if (status && status.alive && status.pid) {
+      try {
+        process.kill(status.pid);
+      } catch {
+        if (process.platform === 'win32') {
+          execFile('taskkill', ['/PID', String(status.pid), '/T', '/F'], { windowsHide: true }, () => {});
+        }
+      }
+    }
+  } catch {
+    /* status may be unreadable, nothing to stop */
+  }
+
+  // Pending/running tasks have nobody to finish them now.
+  try {
+    const list = await tasks.listTasks(50);
+    for (const t of list) {
+      if (t.status === 'pending' || t.status === 'working') {
+        await tasks.finishTask(t.id, { status: 'cancelled', message: 'Приложение остановлено' }).catch(() => {});
+      }
+    }
+  } catch {
+    /* best effort */
+  }
+
+  return { ok: true, message: 'Агент остановлен, сервер закрывается' };
+}
+
 function clamp(n, min, max, fallback) {
   const v = Number(n);
   if (!Number.isFinite(v)) return fallback;
@@ -516,6 +593,25 @@ async function handleRequest(req, res) {
       });
     }
 
+    if (pathname === '/api/open' && req.method === 'POST') {
+      const body = await readBody(req);
+      return openInFileManager(res, body.path);
+    }
+
+    if (pathname === '/api/shutdown' && req.method === 'POST') {
+      const result = await shutdownApp();
+      sendJson(res, 200, result);
+      setTimeout(() => {
+        try {
+          server.close();
+        } catch {
+          /* already closing */
+        }
+        process.exit(0);
+      }, 300);
+      return;
+    }
+
     if (pathname.startsWith('/api/system/') && req.method === 'POST') {
       const id = pathname.slice('/api/system/'.length);
       const body = await readBody(req);
@@ -590,3 +686,15 @@ function listen(attempt = 0) {
 }
 
 listen();
+
+// Closing the console window / Ctrl+C should not leave a detached agent
+// polling an empty queue.
+let shuttingDown = false;
+async function stopFromSignal() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  await shutdownApp().catch(() => {});
+  process.exit(0);
+}
+process.on('SIGINT', stopFromSignal);
+process.on('SIGTERM', stopFromSignal);

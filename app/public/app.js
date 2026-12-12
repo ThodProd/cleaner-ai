@@ -21,6 +21,7 @@ const state = {
   promptOpen: new Set(),
   groupPromptOpen: new Set(),
   openGroups: new Set(),
+  stopped: false,
   expanded: new Set(),
   removed: new Map(), // path -> 'удалено' | 'перемещено'
   filter: '',
@@ -93,6 +94,15 @@ async function api(path, options = {}) {
   return data;
 }
 
+async function openPath(target) {
+  try {
+    const res = await api('/api/open', { method: 'POST', body: { path: target } });
+    toast(res.message || 'Открыто в проводнике');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
 let toastTimer = null;
 function toast(message, isError) {
   const el = $('#toast');
@@ -151,12 +161,13 @@ function renderHero() {
   const running = state.task && isRunning(state.task.status);
   $('#scanBtn').disabled = !d || !!running;
   $('#scanBtn').querySelector('span:last-child').textContent = running ? 'Агент работает…' : 'Сканировать диск';
-  $('#scanBtn').querySelector('.scan-ico').textContent = running ? '◌' : '⌕';
+  $('#scanBtn').querySelector('.scan-ico').textContent = running ? '⏳' : '🔍';
 }
 
 /* ------------------------------ agent ------------------------------ */
 
 async function pollAgent() {
+  if (state.stopped) return;
   try {
     state.agent = await api('/api/agent/status');
   } catch {
@@ -252,6 +263,34 @@ async function startAgent(elevated) {
   }
 }
 
+async function stopApp() {
+  if (state.stopped) return;
+  const ok = window.confirm(
+    'Остановить агента и закрыть сервер CleanerAI?\n\nТекущие задачи будут отменены. Это окно можно будет закрыть.'
+  );
+  if (!ok) return;
+
+  state.stopped = true;
+  stopTaskPoll();
+  const btn = $('#stopBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏻ Останавливаю…';
+  }
+  try {
+    await api('/api/shutdown', { method: 'POST', body: {} });
+  } catch {
+    /* the server may already be down */
+  }
+  $('#agentPanel').classList.remove('working', 'needs', 'done');
+  $('#agentPanel').classList.add('error');
+  $('#agentTitle').textContent = 'Приложение остановлено';
+  $('#agentState').textContent = 'остановлено';
+  $('#agentMsg').textContent = 'Агент и сервер закрыты. Это окно можно закрыть.';
+  if (btn) btn.textContent = '⏻ Остановлено';
+  toast('CleanerAI остановлен — окно можно закрыть');
+}
+
 /* ------------------------------ tasks ------------------------------ */
 
 function stopTaskPoll() {
@@ -323,7 +362,6 @@ function applyScan(result) {
   state.removed.clear();
 
   state.openGroups.clear();
-  (result.groups || []).forEach((g) => state.openGroups.add(g.id));
 
   const totals = result.totals || {};
   const secs = ((result.durationMs || 0) / 1000).toFixed(1).replace('.', ',');
@@ -516,6 +554,7 @@ function rowHTML(item, depth, groupId) {
       ${inherited && !prompt ? '<div class="row-prompt-text inherited">✎ промпт раздела: ' + esc(inherited) + '</div>' : ''}
     </div>
     <div class="row-size" title="${bytesTitle(item.size)}">${fmtBytes(item.size)}</div>
+    <button class="open-btn" data-open="${esc(item.path)}" title="Открыть в проводнике" aria-label="Открыть в проводнике">📂</button>
     <button class="prompt-btn ${prompt ? 'has' : ''}" data-prompt="${esc(item.path)}"
       title="Промпт к этому пункту: что именно сделать">${prompt ? '✎ промпт' : '+ промпт'}</button>
   </div>
@@ -972,6 +1011,7 @@ async function loadHistory() {
 
 function bindEvents() {
   $('#scanBtn').addEventListener('click', scan);
+  $('#stopBtn').addEventListener('click', stopApp);
   $('#agentStartBtn').addEventListener('click', () => startAgent(false));
   $('#agentAdminBtn').addEventListener('click', () => startAgent(true));
   $('#cancelTaskBtn').addEventListener('click', cancelTask);
@@ -1073,6 +1113,11 @@ function bindEvents() {
       renderGroups();
       const ta = document.querySelector(`[data-note-input="${CSS.escape(path)}"]`);
       if (ta) ta.focus();
+      return;
+    }
+    const openBtn = e.target.closest('[data-open]');
+    if (openBtn) {
+      openPath(openBtn.dataset.open);
       return;
     }
     const expand = e.target.closest('[data-expand]');
