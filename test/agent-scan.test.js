@@ -56,6 +56,7 @@ test('game folder outside launchers stays one item and is not split', async () =
     await makeFile(path.join(gameDir, 'game.pak'), 70 * MB);
     await makeFile(path.join(gameDir, 'setup.iso'), 80 * MB);
     await makeFile(path.join(gameDir, 'model.gguf'), 90 * MB);
+    await makeFile(path.join(gameDir, 'saves', 'slot1.sav'), 2048);
 
     const repackDir = path.join(root, 'Torrent', 'RepackGame');
     await fsp.mkdir(repackDir, { recursive: true });
@@ -71,6 +72,8 @@ test('game folder outside launchers stays one item and is not split', async () =
     assert.equal(game.path, gameDir, 'the whole game folder is one item');
     assert.ok(!allPaths.some((p) => p.endsWith('setup.iso')), 'no split into installer file');
     assert.ok(!allPaths.some((p) => p.endsWith('model.gguf')), 'no split into model file');
+    assert.ok(game.hasSaves, 'saves inside a game folder are detected and flagged');
+    assert.ok((game.saves || []).some((p) => p.endsWith('saves')), 'saves path is reported');
 
     const repack = ((byId.installers && byId.installers.items) || []).find((i) => i.name === 'RepackGame');
     assert.ok(repack, 'repack folder shown as one item');
@@ -95,6 +98,55 @@ test('all top-level folders are visible: programs get their own category', async
     assert.ok((byId.apps.items || []).some((i) => i.name === 'Programs'), 'Programs folder is visible');
     assert.ok(allPaths.some((p) => p.endsWith('RandomFolder')), 'unclassified folder is still visible');
     assert.ok(!allPaths.some((p) => p.includes(`${path.sep}Game1${path.sep}`)), 'game folder is one item, not files inside');
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('old untouched files form their own group, personal folders stay out', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cleaner-ai-old-'));
+  try {
+    const backup = path.join(root, 'Backups', 'old-backup.bak');
+    const doc = path.join(root, 'Documents', 'thesis.docx');
+    const photo = path.join(root, 'Documents', 'old-photo.jpg');
+    await makeFile(backup, 120 * MB);
+    await makeFile(doc, 120 * MB);
+    await makeFile(photo, 120 * MB);
+
+    const fiveYearsAgo = new Date(Date.now() - 5 * 365 * 24 * 60 * 60 * 1000);
+    for (const file of [backup, doc, photo]) await fsp.utimes(file, fiveYearsAgo, fiveYearsAgo);
+
+    const result = await analyze(root, { drive: { letter: 'T', root }, onProgress: () => {} });
+    const byId = Object.fromEntries(result.groups.map((g) => [g.id, g]));
+    const oldPaths = (byId.old && byId.old.items) || [];
+
+    assert.ok(byId.old, 'old group exists');
+    assert.ok(oldPaths.some((i) => i.name === 'old-backup.bak'), 'old backup is offered');
+    assert.ok(
+      !oldPaths.some((i) => i.path.toLowerCase().includes(`${path.sep}documents${path.sep}`)),
+      'personal documents and photos are never in the old group'
+    );
+    assert.ok(result.machine.oldThresholdDays >= 60, 'threshold depends on OS age and is never tiny');
+    assert.ok(result.machine.oldThresholdDays <= 1095, 'threshold is capped at three years');
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('portable program is shown as one folder, not as its inner heavy file', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cleaner-ai-app-'));
+  try {
+    const appDir = path.join(root, 'VendorApp');
+    await makeFile(path.join(appDir, 'app.exe'), 1 * MB);
+    await makeFile(path.join(appDir, 'core.dll'), 1 * MB);
+    await makeFile(path.join(appDir, 'data.bin'), 700 * MB);
+
+    const result = await analyze(root, { drive: { letter: 'T', root }, onProgress: () => {} });
+    const byId = Object.fromEntries(result.groups.map((g) => [g.id, g]));
+    const allPaths = result.groups.flatMap((g) => g.items.map((i) => i.path));
+
+    assert.ok((byId.apps.items || []).some((i) => i.name === 'VendorApp'), 'program folder is one apps item');
+    assert.ok(!allPaths.some((p) => p.endsWith('data.bin')), 'inner data file is not a separate item');
   } finally {
     await fsp.rm(root, { recursive: true, force: true });
   }

@@ -18,6 +18,7 @@
 
 const path = require('path');
 const fsp = require('fs').promises;
+const { execFile } = require('child_process');
 const { scanRoot } = require('./scanner');
 const { AI_EXT, INSTALLER_EXT, MEDIA_EXT, ARCHIVE_EXT, CACHE_SEGMENTS } = require('./categorize');
 const { protectionReason } = require('./safety');
@@ -35,6 +36,10 @@ const MIN_CACHE = 80 * MB;
 const MIN_INSTALLER = 80 * MB;
 const MIN_MEDIA = 200 * MB;
 const MIN_HEAVY = 1 * GB;
+const MIN_OLD_FILE = 50 * MB;
+const MIN_OLD_DIR = 200 * MB;
+const MAX_OLD = 120;
+const DAY = 24 * 60 * 60 * 1000;
 const MAX_ITEMS_PER_GROUP = 120;
 const MAX_EMPTY = 80;
 
@@ -132,6 +137,33 @@ const GAME_DATA_EXT = new Set(['.pak', '.uasset', '.umap', '.assets', '.bundle',
 const REPACK_EXE = new Set(['setup.exe', 'install.exe', 'installer.exe', 'autorun.exe']);
 const REPACK_DATA_EXT = new Set(['.bin', '.cab', '.dat', '.iso', '.mdf', '.nrg', '.wim', '.001']);
 
+// "Old" must never mean "personal" or "still needed". Private documents,
+// media, saves and projects are excluded even when untouched for years.
+const PERSONAL_SEGMENTS = new Set([
+  'documents',
+  'desktop',
+  'downloads',
+  'pictures',
+  'photos',
+  'videos',
+  'music',
+  'onedrive',
+  'dropbox',
+  'saved games',
+  'savedgames',
+  'savegames',
+  'saves',
+  'savegame',
+  'userdata',
+  'profiles',
+  'profile'
+]);
+const DOC_EXT = new Set(['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.pdf', '.rtf', '.odt', '.epub', '.psd', '.ai', '.kra']);
+const SOURCE_EXT = new Set(['.js', '.ts', '.jsx', '.tsx', '.py', '.cs', '.cpp', '.c', '.h', '.java', '.go', '.rs', '.rb', '.php', '.swift', '.kt', '.sql', '.md', '.json', '.toml', '.yml', '.yaml']);
+// Files that make a folder a working project. Such a folder is never offered
+// as "old garbage" — the sources may simply not have been touched for a while.
+const PROJECT_MARKERS = new Set(['.git', '.svn', 'package.json', 'go.mod', 'cargo.toml', 'requirements.txt', 'pyproject.toml', 'composer.json', 'pom.xml', 'build.gradle', 'cmakelists.txt']);
+
 function hasAny(set, names) {
   return names.some((n) => set.has(n));
 }
@@ -169,7 +201,7 @@ function classifyFolder(info) {
   if (gameData || engineish) return 'game';
 
   if (hasAny(info.files, [...REPACK_EXE]) && hasAny(info.exts, [...REPACK_DATA_EXT])) return 'repack';
-  if (info.exe && (info.dlls >= 2 || info.dirs.has('data') || info.dirs.has('assets') || info.dirs.has('mods'))) {
+  if (info.exe && (info.dlls >= 1 || info.dirs.has('data') || info.dirs.has('assets') || info.dirs.has('mods'))) {
     return 'folder';
   }
   return null;
@@ -196,6 +228,11 @@ const GROUPS = {
     title: 'Программы и портативные приложения',
     icon: '🧩',
     desc: 'Папки с программами (Programs, Portable, Tools). Агент не трогает их без вашего выбора.'
+  },
+  old: {
+    title: 'Старые и давно не использованные файлы',
+    icon: '🕰️',
+    desc: 'Не изменялись очень давно. Возраст считается относительно возраста Windows; личные папки, сохранения, медиа и проекты сюда не попадают.'
   },
   cache: {
     title: 'Кэши и временные данные',
@@ -251,6 +288,79 @@ function extOf(name) {
 
 function baseName(p) {
   return path.basename(String(p).replace(/[\\/]+$/, ''));
+}
+
+/** Human age: 3 дня, 7 месяцев, 2,4 года. */
+function fmtAge(days) {
+  const d = Math.max(0, Number(days) || 0);
+  if (d < 1) return 'сегодня';
+  if (d < 45) return `${Math.round(d)} дн`;
+  if (d < 365) return `${Math.round(d / 30)} мес`;
+  const years = d / 365;
+  return `${years.toFixed(years >= 10 ? 0 : 1).replace('.', ',')} г`;
+}
+
+/** When Windows was installed — the yardstick for "this file is old". */
+async function windowsInstalledAt() {
+  if (process.platform !== 'win32') return 0;
+
+  // Registry is authoritative: file timestamps get rewritten by updates.
+  const fromRegistry = await new Promise((resolve) => {
+    execFile(
+      'reg.exe',
+      ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion', '/v', 'InstallDate'],
+      { windowsHide: true },
+      (err, stdout) => {
+        if (err || !stdout) return resolve(0);
+        const m = String(stdout).match(/InstallDate\s+REG_DWORD\s+0x([0-9a-f]+)/i);
+        if (!m) return resolve(0);
+        const seconds = parseInt(m[1], 16);
+        resolve(seconds > 0 ? seconds * 1000 : 0);
+      }
+    );
+  });
+  if (fromRegistry && fromRegistry < Date.now()) return fromRegistry;
+
+  const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+  const probes = [sysRoot, path.join(sysRoot, 'System32', 'ntoskrnl.exe')];
+  for (const probe of probes) {
+    try {
+      const st = await fsp.stat(probe);
+      const born = st.birthtimeMs || st.ctimeMs;
+      if (born && born > 0 && born < Date.now()) return born;
+    } catch {
+      /* try the next probe */
+    }
+  }
+  return 0;
+}
+
+/**
+ * Cutting age for "old" files.
+ *
+ * On a fresh Windows half a year of silence is already suspicious; on a machine
+ * that lives for 6 years, a file untouched for a year is perfectly normal. So
+ * the threshold grows with the age of the installation: half of it, clamped to
+ * 60 days … 3 years. That way "old" means old for THIS computer.
+ */
+function oldThresholdDays(osAgeDays) {
+  if (!osAgeDays || osAgeDays <= 0) return 365;
+  return Math.min(1095, Math.max(60, Math.round(osAgeDays / 2)));
+}
+
+function inPersonalArea(p) {
+  const parts = lower(p).split(/[\\/]+/).filter(Boolean);
+  return parts.some((part) => PERSONAL_SEGMENTS.has(part));
+}
+
+/** 1 папка / 2 папки / 5 папок */
+function pluralRu(n, one, few, many) {
+  const value = Math.abs(Number(n) || 0) % 100;
+  const last = value % 10;
+  if (value > 10 && value < 20) return many;
+  if (last === 1) return one;
+  if (last >= 2 && last <= 4) return few;
+  return many;
 }
 
 function fmtBytes(n) {
@@ -341,12 +451,12 @@ async function analyze(root, opts = {}) {
   const isInsideItem = (p) => itemPaths.some((x) => lower(p) === lower(x) || isUnder(p, x));
   const hasItemInside = (p) => itemPaths.some((x) => isUnder(x, p));
 
-  function add(node, group, name, hint, safety, badge) {
+  function add(node, group, name, hint, safety, badge, extra) {
     if (itemPaths.length >= 900) return null;
     if (!node || node.skipped) return null;
     if (isInsideItem(node.path)) return null;
     if (itemPaths.some((x) => lower(x) === lower(node.path))) return null;
-    const item = itemFromNode(node, group, name, hint, safety, badge);
+    const item = itemFromNode(node, group, name, hint, safety, badge, extra);
     candidates.push(item);
     itemPaths.push(node.path);
     return item;
@@ -400,9 +510,10 @@ async function analyze(root, opts = {}) {
   onProgress(82, 'Агент распознаёт игры и репаки вне лаунчеров…');
   let externalGameCount = 0;
   let repackCount = 0;
+  let externalAppCount = 0;
   const gameFolderCandidates = flat
     .filter((x) => x.node.kind === 'dir' && !x.node.skipped && x.node.size >= MIN_GAME)
-    .filter((x) => x.depth <= 3)
+    .filter((x) => x.depth <= 4)
     .map((x) => x.node)
     .filter((n) => !itemPaths.some((p) => lower(p) === lower(n.path)))
     .sort((a, b) => {
@@ -411,7 +522,7 @@ async function analyze(root, opts = {}) {
       if (da !== db) return da - db;
       return b.size - a.size;
     })
-    .slice(0, 250);
+    .slice(0, 300);
 
   for (const dir of gameFolderCandidates) {
     checkCancel();
@@ -432,8 +543,57 @@ async function analyze(root, opts = {}) {
       if (add(dir, 'games', dir.name, 'Игра/репак вне лаунчера. Показывается одной папкой; сохранения уточните промптом.', 'review', 'игра')) externalGameCount++;
     } else if (kind === 'repack') {
       if (add(dir, 'installers', dir.name, 'Папка-репак с установщиком. Показывается целиком, а не отдельными файлами.', 'review', 'репак')) repackCount++;
-    } else if (dir.size >= 500 * MB) {
-      add(dir, 'heavy', dir.name, 'Крупная папка приложения. Показывается целиком, чтобы не дробить на файлы.', 'review', 'папка');
+    } else {
+      // exe + dll/data means a program or portable app. Show the whole folder
+      // so that its inner data file is never listed as a separate "heavy" item.
+      if (
+        add(
+          dir,
+          'apps',
+          dir.name,
+          'Программа/портативное приложение. Показывается целиком; удаляйте только если действительно не нужна.',
+          'review',
+          'программа'
+        )
+      ) {
+        externalAppCount++;
+      }
+    }
+  }
+
+  // --- saves awareness --------------------------------------------------
+  // Deleting a whole game folder also deletes saves inside it. The agent does
+  // not silently move them (that would surprise Steam), but it must tell the
+  // user exactly where they are before anything is removed.
+  const SAVE_DIR_NAMES = new Set([
+    'saves',
+    'save',
+    'savegame',
+    'savegames',
+    'saved games',
+    'savedata',
+    'save data',
+    'userdata',
+    'profile',
+    'profiles'
+  ]);
+  let savesAnnotated = 0;
+  for (const item of candidates) {
+    if (savesAnnotated >= 150) break;
+    if (item.group !== 'games' || item.kind !== 'dir') continue;
+    savesAnnotated++;
+    try {
+      const entries = await fsp.readdir(item.path, { withFileTypes: true });
+      const saves = entries
+        .filter((e) => e.isDirectory() && SAVE_DIR_NAMES.has(lower(e.name)))
+        .map((e) => path.join(item.path, e.name));
+      if (saves.length) {
+        item.hasSaves = true;
+        item.saves = saves;
+        item.hint = `${item.hint} Внутри есть сохранения (${saves.map(baseName).join(', ')}) — без своего промпта они уйдут вместе с игрой.`;
+      }
+    } catch {
+      /* no rights or folder gone — nothing to annotate */
     }
   }
 
@@ -497,6 +657,71 @@ async function analyze(root, opts = {}) {
     if (n.kind !== 'dir' || !MEDIA_DIRS.has(lower(n.name)) || n.size < MIN_HEAVY) continue;
     if (hasItemInside(n.path)) continue;
     add(n, 'media', n.name, 'Папка с медиа. Уточните промптом, что оставить.', 'review', 'медиа');
+  }
+
+  // --- old, long untouched files ---------------------------------------
+  // Age is measured against the age of this Windows install: on a fresh
+  // machine 60 days of silence already means "old", on an old machine the
+  // threshold grows up to 3 years. Personal folders, saves, media, documents
+  // and projects are never offered here, so "old" cannot destroy what matters.
+  onProgress(94, 'Агент смотрит, что давно не менялось…');
+  const nowMs = Date.now();
+  const osInstalledAt = await windowsInstalledAt();
+  const osAgeDays = osInstalledAt ? Math.max(1, (nowMs - osInstalledAt) / DAY) : 0;
+  const oldDays = oldThresholdDays(osAgeDays);
+  const oldCutoff = nowMs - oldDays * DAY;
+
+  const oldFiles = flat
+    .map((x) => x.node)
+    .filter((n) => n.kind === 'file' && n.size >= MIN_OLD_FILE && n.mtime > 0 && n.mtime < oldCutoff)
+    .filter((n) => !isInsideItem(n.path) && !inPersonalArea(n.path))
+    .filter((n) => {
+      const ext = extOf(n.name);
+      return !MEDIA_EXT.has(ext) && !DOC_EXT.has(ext) && !SOURCE_EXT.has(ext);
+    })
+    .sort((a, b) => b.size - a.size)
+    .slice(0, MAX_OLD);
+
+  const oldFolderCandidates = flat
+    .map((x) => x.node)
+    .filter((n) => n.kind === 'dir' && n.size >= MIN_OLD_DIR && n.newest > 0 && n.newest < oldCutoff)
+    .filter((n) => !isInsideItem(n.path) && !hasItemInside(n.path) && !inPersonalArea(n.path))
+    .sort((a, b) => b.size - a.size)
+    .slice(0, 200);
+
+  let oldCount = 0;
+  const addOld = (node) => {
+    if (oldCount >= MAX_OLD) return;
+    const last = node.kind === 'file' ? node.mtime : node.newest;
+    const ageDays = Math.max(0, Math.round((nowMs - last) / DAY));
+    const dateStr = new Date(last).toLocaleDateString('ru-RU');
+    const isDir = node.kind === 'dir';
+    const hint =
+      `${isDir ? 'Папка' : 'Файл'} не менялся с ${dateStr} (${fmtAge(ageDays)}). ` +
+      `Это не значит «мусор»: проверьте путь, при сомнении уточните промптом.`;
+    const item = add(node, 'old', node.name, hint, 'review', isDir ? 'старая папка' : 'старый файл', {
+      ageDays,
+      lastModified: new Date(last).toISOString()
+    });
+    if (item) oldCount++;
+  };
+
+  for (const node of oldFiles) addOld(node);
+
+  for (const node of oldFolderCandidates) {
+    if (oldCount >= MAX_OLD) break;
+    checkCancel();
+    if (isInsideItem(node.path) || hasItemInside(node.path)) continue;
+    let info = null;
+    try {
+      info = await inspectFolder(node.path);
+    } catch {
+      continue;
+    }
+    // A working project is not garbage just because it is quiet.
+    if (hasAny(info.files, [...PROJECT_MARKERS]) || hasAny(info.dirs, [...PROJECT_MARKERS])) continue;
+    if (hasAny(info.exts, [...DOC_EXT])) continue;
+    addOld(node);
   }
 
   // --- heavy places (deepest first, no double counting) -----------------
@@ -617,7 +842,7 @@ async function analyze(root, opts = {}) {
       notes.push(`По общему промпту скрыты разделы: ${rules.map((id) => GROUPS[id].title).join(', ')}.`);
     }
 
-    const only = lowerPrompt.match(/(?:^|\s)только\s+(игр|steam|кэш|мусор|модел|ии|установ|медиа|архив|пуст)/);
+    const only = lowerPrompt.match(/(?:^|\s)только\s+(игр|steam|кэш|мусор|модел|ии|установ|медиа|архив|пуст|стар|давн|программ)/);
     if (only) {
       const wanted = new Set();
       if (/игр|steam/.test(only[1])) wanted.add('games');
@@ -627,6 +852,8 @@ async function analyze(root, opts = {}) {
       if (/установ|архив/.test(only[1])) wanted.add('installers');
       if (/медиа/.test(only[1])) wanted.add('media');
       if (/пуст/.test(only[1])) wanted.add('empty');
+      if (/стар|давн/.test(only[1])) wanted.add('old');
+      if (/программ/.test(only[1])) wanted.add('apps');
       if (wanted.size) {
         filtered = filtered.filter((g) => wanted.has(g.id));
         notes.push(`По общему промпту показаны только разделы: ${[...wanted].map((id) => GROUPS[id].title).join(', ')}.`);
@@ -656,7 +883,9 @@ async function analyze(root, opts = {}) {
   }
   const devItems = byGroup.get('dev') || [];
   if (devItems.length && groups.some((g) => g.id === 'dev')) {
-    notes.push(`Сборочного мусора: ${devItems.length} папок. Только пересоздаваемые артефакты — исходники не тронуты.`);
+    notes.push(
+      `Сборочного мусора: ${devItems.length} ${pluralRu(devItems.length, 'папка', 'папки', 'папок')}. Только пересоздаваемые артефакты — исходники не тронуты.`
+    );
   }
   const appItems = byGroup.get('apps') || [];
   if (appItems.length) {
@@ -665,6 +894,18 @@ async function analyze(root, opts = {}) {
   const otherItems = byGroup.get('other') || [];
   if (otherItems.length) {
     notes.push(`Остальных папок: ${otherItems.length} — показаны, чтобы на диске ничего не пропало.`);
+  }
+  const oldItemsFound = byGroup.get('old') || [];
+  if (oldItemsFound.length) {
+    const osNote = osAgeDays
+      ? ` Windows установлена ${fmtAge(osAgeDays)} назад, поэтому «старое» = без изменений дольше ${fmtAge(oldDays)}.`
+      : ' Возраст Windows определить не удалось, поэтому порог — 1 год.';
+    notes.push(
+      `Старых файлов и папок: ${oldItemsFound.length}.${osNote} Личные папки, сохранения, медиа, документы и проекты сюда не попадают.`
+    );
+  }
+  if (externalAppCount) {
+    notes.push(`Программ вне папок Programs/Tools распознано: ${externalAppCount} — каждая показана целиком.`);
   }
   if (errors) notes.push(`Не удалось прочитать объектов: ${errors} (нужны права администратора?).`);
 
@@ -687,7 +928,12 @@ async function analyze(root, opts = {}) {
       driveUsed: drive.used || 0
     },
     groups,
-    notes
+    notes,
+    machine: {
+      osInstalledAt: osInstalledAt ? new Date(osInstalledAt).toISOString() : null,
+      osAgeDays: Math.round(osAgeDays),
+      oldThresholdDays: Math.round(oldDays)
+    }
   };
 }
 

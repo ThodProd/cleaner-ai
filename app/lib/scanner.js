@@ -37,6 +37,10 @@ function makeNode(name, fullPath, kind, parent) {
     rel: parent ? (parent.rel ? parent.rel + '\\' + name : name) : name,
     kind,
     size: 0,
+    // mtime of the file itself; `newest` is the newest mtime in the subtree,
+    // so a folder can be judged by how long ago anything inside changed.
+    mtime: 0,
+    newest: 0,
     files: 0,
     dirs: 0,
     errors: 0,
@@ -124,6 +128,7 @@ async function walkTree(root, opts = {}) {
         while (n) {
           n.size += st.size;
           n.files++;
+          if (st.mtimeMs > n.newest) n.newest = st.mtimeMs;
           n = n.parent;
         }
 
@@ -133,6 +138,8 @@ async function walkTree(root, opts = {}) {
           const child = makeNode(d.name, full, 'file', node);
           child.size = st.size;
           child.files = 1;
+          child.mtime = st.mtimeMs;
+          child.newest = st.mtimeMs;
           node.childrenMap.set(d.name, child);
           node.children.push(child);
           if (opts.onLargeFile) opts.onLargeFile(child);

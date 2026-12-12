@@ -63,6 +63,16 @@ function bytesTitle(bytes) {
   return `${Number(bytes || 0).toLocaleString('ru-RU')} байт`;
 }
 
+/** Возраст файла так, как его читает человек: 12 дн., 7 мес., 2,4 г. */
+function fmtAge(days) {
+  const d = Math.max(0, Number(days) || 0);
+  if (d < 1) return 'сегодня';
+  if (d < 45) return `${Math.round(d)} дн`;
+  if (d < 365) return `${Math.round(d / 30)} мес`;
+  const years = d / 365;
+  return `${years.toFixed(years >= 10 ? 0 : 1).replace('.', ',')} г`;
+}
+
 function fmtTime(iso) {
   if (!iso) return '';
   try {
@@ -371,6 +381,7 @@ function applyScan(result) {
     (totals.errors ? ` · ошибок доступа: ${totals.errors}` : '');
   $('#resultSummary').textContent =
     `${fmtBytes(totals.candidateSize || 0)} можно освободить · ${totals.items || 0} ${plural(totals.items || 0, 'пункт', 'пункта', 'пунктов')} · выберите нужное`;
+  renderNotes(result);
   renderGroups();
   updateBottom();
   $('#resultsToolbar').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -411,6 +422,11 @@ async function scan() {
   $('#emptyState').classList.add('hidden');
   $('#statusLine').textContent = 'Передаю задачу агенту…';
   $('#resultSummary').textContent = `Агент сканирует ${state.drive.letter}: …`;
+  const notesBox = $('#resultNotes');
+  if (notesBox) {
+    notesBox.innerHTML = '';
+    notesBox.classList.add('hidden');
+  }
 
   try {
     const res = await api('/api/tasks', {
@@ -464,6 +480,11 @@ function tagFor(item) {
   if (item.safety === 'safe') tags.push('<span class="tag t-safe">безопасно</span>');
   if (item.safety === 'protected') tags.push('<span class="tag t-sys">защищено</span>');
   if (item.badge) tags.push(`<span class="tag t-dim">${esc(item.badge)}</span>`);
+  if (item.hasSaves) tags.push('<span class="tag t-save" title="Внутри есть папка сохранений">💾 сохранения</span>');
+  if (item.ageDays != null) {
+    const when = item.lastModified ? ` · ${new Date(item.lastModified).toLocaleDateString('ru-RU')}` : '';
+    tags.push(`<span class="tag t-old" title="Последнее изменение${esc(when)}">🕰️ не менялся ${fmtAge(item.ageDays)}</span>`);
+  }
   if (item.group === 'empty') tags.push('<span class="tag t-empty">пусто</span>');
   return tags.join('');
 }
@@ -575,6 +596,26 @@ function groupPromptEditorHTML(group) {
       placeholder="Например: удалить только недокачанные игры; сохранения и настройки не трогать">${esc(value)}</textarea>
     <div class="hint">Применится ко всем выбранным пунктам раздела, у которых нет своего промпта.</div>
   </div>`;
+}
+
+function renderNotes(result) {
+  const box = $('#resultNotes');
+  if (!box) return;
+  const machine = (result && result.machine) || {};
+  const lines = [];
+  if (machine.osAgeDays) {
+    lines.push(
+      `<div class="note-machine">🖥 Windows установлена ${fmtAge(machine.osAgeDays)} назад — «старым» считаю то, что не менялось дольше ${fmtAge(machine.oldThresholdDays)}.</div>`
+    );
+  }
+  for (const note of (result && result.notes) || []) lines.push(`<div>${esc(note)}</div>`);
+  if (!lines.length) {
+    box.innerHTML = '';
+    box.classList.add('hidden');
+    return;
+  }
+  box.innerHTML = lines.join('');
+  box.classList.remove('hidden');
 }
 
 function renderGroups() {
@@ -700,7 +741,10 @@ function updateBottom() {
 /* ------------------------------ apply modal ------------------------------ */
 
 function openApplyModal() {
-  const items = [...state.selection.values()].map((i) => ({ ...i, note: effectiveNote(i) }));
+  const items = [...state.selection.values()].map((i) => {
+    const full = findItem(i.path) || {};
+    return { ...i, hasSaves: full.hasSaves, saves: full.saves, ageDays: full.ageDays, note: effectiveNote(i) };
+  });
   if (!items.length) return;
   const total = items.reduce((s, i) => s + i.size, 0);
   const taskPrompt = state.applyPrompt.trim();
@@ -721,6 +765,13 @@ function openApplyModal() {
         ? 'Агент прочитает промпт и выполнит написанное: объединит папки, переместит или удалит только лишнее. Выбранное не будет удалено вслепую.'
         : 'Промпт по умолчанию — «Удалить выделенное». Агент удалит выбранные пункты, по умолчанию в корзину.';
   const confirmLabel = 'Применить';
+
+  const saveItems = items.filter((i) => i.hasSaves && (i.saves || []).length);
+  const savesWarning = saveItems.length
+    ? `<div class="warn-box save-warn">💾 <b>В выбранных пунктах есть сохранения.</b><br>${saveItems
+        .map((i) => `${esc(i.path)} → ${(i.saves || []).map((s) => esc(s.split(/[\\/]/).pop())).join(', ')}`)
+        .join('<br>')}<br>Без своего промпта они будут удалены вместе с папкой. Напишите у пункта «сохранения сохранить», если они нужны.</div>`
+    : '';
 
   const extra = hasPrompts
     ? `${!defaultPrompt ? `<div class="handoff-prompt">${esc(taskPrompt)}</div>` : ''}
@@ -746,6 +797,7 @@ function openApplyModal() {
         </div>`).join('')}
       </div>
       ${extra}
+      ${savesWarning}
       <label class="confirm-label">Напишите <b>УДАЛИТЬ</b>, чтобы подтвердить
         <input id="confirmInput" autocomplete="off" placeholder="УДАЛИТЬ">
       </label>

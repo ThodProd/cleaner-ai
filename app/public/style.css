@@ -175,6 +175,13 @@ button.small { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
   margin: 18px 0 8px;
 }
 .result-summary { color: var(--muted); font-size: 12.5px; }
+.result-notes {
+  flex-basis: 100%; margin-top: 2px; padding: 9px 11px;
+  background: rgba(15, 23, 42, 0.55); border: 1px solid var(--line);
+  border-radius: 10px; color: var(--dim); font-size: 11.5px; line-height: 1.55;
+  display: flex; flex-direction: column; gap: 3px;
+}
+.result-notes .note-machine { color: #fdba74; font-weight: 600; }
 .result-tools { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .search {
   background: var(--panel); color: var(--text); border: 1px solid var(--line);
@@ -288,6 +295,9 @@ button.small { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
 .t-sys { background: rgba(248, 113, 113, 0.1); color: #fca5a5; border-color: #7a2626; }
 .t-media { background: rgba(56, 189, 248, 0.1); color: #7dd3fc; border-color: #1e4a6b; }
 .t-empty { background: #1b2433; color: #94a3b8; border-color: #2b3a4e; }
+.t-old { background: rgba(251, 146, 60, 0.12); color: #fdba74; border-color: #7a4416; }
+.t-save { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border-color: #1e4a6b; }
+.warn-box.save-warn { border-color: #7a4416; background: rgba(251, 146, 60, 0.09); color: #fdba74; }
 .t-prompt { background: rgba(192, 132, 252, 0.14); color: #e9d5ff; border-color: #5b3f86; }
 
 /* ---------------- bottom bar ---------------- */
