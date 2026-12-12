@@ -1,7 +1,8 @@
 'use strict';
 
 /* =====================================================================
-   CleanerAI UI
+   CleanerAI UI — a visual layer over the agent.
+   The browser only creates tasks and renders what the agent returns.
    ===================================================================== */
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -9,27 +10,22 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 const state = {
   status: null,
+  drives: [],
   drive: null,
-  scanning: false,
-  es: null,
   result: null,
-  selection: new Map(), // path -> {path, name, size, note}
-  expanded: new Set(),
-  notesOpen: new Set(),
-  noteOn: new Set(),
-  groupNotes: new Map(),
-  groupNotesOpen: new Set(),
-  groupNoteOn: new Set(),
-  childrenCache: new Map(),
+  selection: new Map(), // path -> { path, name, size, group, note }
+  groupPrompts: new Map(), // groupId -> text
+  promptOpen: new Set(),
+  groupPromptOpen: new Set(),
   openGroups: new Set(),
+  expanded: new Set(),
+  removed: new Map(), // path -> 'удалено' | 'перемещено'
   filter: '',
-  minSize: 0,
-  target: Number(localStorage.getItem('dc-target') || 0) || 0,
-  request: null,
-  requestPoll: null,
+  globalPrompt: localStorage.getItem('cleaner-ai-prompt') || '',
   agent: null,
-  deleted: new Set(),
-  loadingPath: null
+  task: null, // active or last task shown in the agent panel
+  poll: null,
+  handoff: null
 };
 
 /* ------------------------------ utils ------------------------------ */
@@ -58,10 +54,26 @@ function fmtBytes(bytes) {
   return `${value.toFixed(digits).replace('.', ',')} ${units[i]}`;
 }
 
-const fmtGB = (bytes) => (Number(bytes) / 1073741824).toFixed(1).replace('.', ',');
-
 function bytesTitle(bytes) {
   return `${Number(bytes || 0).toLocaleString('ru-RU')} байт`;
+}
+
+function fmtTime(iso) {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function plural(n, one, few, many) {
+  const abs = Math.abs(Number(n) || 0) % 100;
+  const last = abs % 10;
+  if (abs > 10 && abs < 20) return many;
+  if (last === 1) return one;
+  if (last >= 2 && last <= 4) return few;
+  return many;
 }
 
 async function api(path, options = {}) {
@@ -84,48 +96,58 @@ function toast(message, isError) {
   el.classList.toggle('error', !!isError);
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 3400);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3800);
 }
 
-/* ------------------------------ boot ------------------------------ */
+const isFinal = (status) => ['done', 'failed', 'needs_agent', 'cancelled'].includes(status);
+const isRunning = (status) => status === 'pending' || status === 'working';
+
+/* ------------------------------ status ------------------------------ */
 
 async function refreshStatus(refreshDrives) {
   const data = await api('/api/status' + (refreshDrives ? '?refresh=1' : ''));
   state.status = data;
-  if (!state.drive || !data.drives.find((d) => d.letter === state.drive.letter)) {
-    state.drive = data.drives[0] || null;
-  } else {
-    state.drive = data.drives.find((d) => d.letter === state.drive.letter);
-  }
+  state.drives = data.drives || [];
+  const keep = state.drive && state.drives.find((d) => d.letter === state.drive.letter);
+  state.drive = keep || state.drives[0] || null;
   renderAdmin();
   renderDrives();
+  renderHero();
   renderActions();
 }
 
 function renderAdmin() {
-  const admin = state.status && state.status.admin;
+  const admin = !!(state.status && state.status.admin);
   const badge = $('#adminBadge');
   badge.textContent = admin ? 'Администратор' : 'Обычные права';
   badge.className = 'badge ' + (admin ? 'ok' : 'warn');
-  $('#elevateBtn').classList.toggle('hidden', !!admin);
+  $('#elevateBtn').classList.toggle('hidden', admin);
 }
 
 function renderDrives() {
-  const el = $('#drives');
-  if (!state.drives) state.drives = (state.status && state.status.drives) || [];
-  el.innerHTML = state.status.drives
+  $('#drives').innerHTML = state.drives
     .map((d) => {
       const active = state.drive && state.drive.letter === d.letter;
-      return `<div class="drive ${active ? 'active' : ''}" data-drive="${esc(d.letter)}">
+      return `<div class="drive ${active ? 'active' : ''}" data-drive="${esc(d.letter)}" title="Клик — выбрать, двойной клик — сканировать">
         <div class="drive-head">
           <div class="drive-letter">${esc(d.letter)}:<span>${esc(d.label || '')}</span></div>
           <div class="drive-free"><b>${fmtBytes(d.free)}</b> свободно</div>
         </div>
         <div class="drive-bar"><i style="width:${d.percent || 0}%"></i></div>
-        <div class="drive-type">${esc(d.type || '')} · ${fmtBytes(d.total)}</div>
+        <div class="drive-type">${esc(d.type || '')} · ${fmtBytes(d.total)} всего</div>
       </div>`;
     })
     .join('');
+}
+
+function renderHero() {
+  const d = state.drive;
+  $('#heroDrive').textContent = d ? `${d.letter}:` : '—';
+  $('#heroFree').textContent = d ? `свободно ${fmtBytes(d.free)} из ${fmtBytes(d.total)}` : 'Выберите диск выше';
+  const running = state.task && isRunning(state.task.status);
+  $('#scanBtn').disabled = !d || !!running;
+  $('#scanBtn').querySelector('span:last-child').textContent = running ? 'Агент работает…' : 'Сканировать диск';
+  $('#scanBtn').querySelector('.scan-ico').textContent = running ? '◌' : '⌕';
 }
 
 /* ------------------------------ agent ------------------------------ */
@@ -136,48 +158,89 @@ async function pollAgent() {
   } catch {
     state.agent = { alive: false };
   }
-  renderAgent();
+  if (!state.task || isFinal(state.task.status)) renderAgent();
 }
 
 function renderAgent() {
-  const a = state.agent || { alive: false };
   const panel = $('#agentPanel');
   const title = $('#agentTitle');
+  const stateLabel = $('#agentState');
   const msg = $('#agentMsg');
-  panel.classList.remove('working', 'needs', 'error');
+  const wrap = $('#agentProgressWrap');
+  const bar = $('#agentProgress');
+  panel.classList.remove('working', 'needs', 'error', 'done');
 
-  if (!a.alive) {
-    title.textContent = 'Агент не запущен';
-    msg.textContent = 'Запусти агента — он примет заявку и удалит выбранное.';
-    $('#agentStartBtn').classList.remove('hidden');
-    $('#agentAdminBtn').classList.remove('hidden');
+  const task = state.task;
+  if (task && isRunning(task.status)) {
+    panel.classList.add('working');
+    title.textContent = task.type === 'scan' ? 'Агент сканирует диск' : 'Агент выполняет задачу';
+    stateLabel.textContent = task.status === 'pending' ? 'в очереди' : 'работает';
+    msg.textContent = (task.progress && task.progress.message) || 'Готовится…';
+    wrap.classList.remove('hidden');
+    bar.style.width = Math.max(2, Number(task.progress && task.progress.percent) || 2) + '%';
+    $('#cancelTaskBtn').classList.remove('hidden');
+    $('#agentStartBtn').classList.add('hidden');
+    $('#agentAdminBtn').classList.add('hidden');
+    renderHero();
     return;
   }
 
-  $('#agentStartBtn').classList.add('hidden');
-  $('#agentAdminBtn').classList.toggle('hidden', !!(state.status && state.status.admin));
+  $('#cancelTaskBtn').classList.add('hidden');
+  wrap.classList.add('hidden');
+
+  if (task && isFinal(task.status)) {
+    const map = {
+      done: ['готово', ''],
+      failed: ['ошибка', 'error'],
+      needs_agent: ['нужен ИИ-агент', 'needs'],
+      cancelled: ['отменено', '']
+    };
+    const [label, cls] = map[task.status] || [task.status, ''];
+    if (cls) panel.classList.add(cls);
+    title.textContent = task.type === 'scan' ? 'Агент просканировал диск' : 'Агент выполнил задачу';
+    stateLabel.textContent = label;
+    msg.textContent = (task.error ? task.error + ' · ' : '') + ((task.progress && task.progress.message) || '');
+    renderHero();
+    return;
+  }
+
+  const a = state.agent || { alive: false };
+  if (state.status && state.status.elevating) {
+    panel.classList.add('working');
+    title.textContent = 'Запускаю от администратора';
+    stateLabel.textContent = 'UAC';
+    msg.textContent = 'Подтвердите запрос Windows — приложение перезапустится с полными правами.';
+    $('#agentStartBtn').classList.add('hidden');
+    $('#agentAdminBtn').classList.add('hidden');
+    renderHero();
+    return;
+  }
+  if (!a.alive) {
+    panel.classList.add('error');
+    title.textContent = 'Агент не запущен';
+    stateLabel.textContent = 'офлайн';
+    msg.textContent = 'Запустите агента — он примет задачу и выполнит её.';
+    $('#agentStartBtn').classList.remove('hidden');
+    $('#agentAdminBtn').classList.remove('hidden');
+    renderHero();
+    return;
+  }
 
   title.textContent = a.admin ? 'Агент (администратор)' : 'Агент';
-  if (a.state === 'working') {
-    panel.classList.add('working');
-    msg.textContent = a.message || 'Выполняю заявку…';
-  } else if (a.state === 'needs_agent') {
-    panel.classList.add('needs');
-    msg.textContent = a.message || 'Нужны уточнения от ИИ-агента';
-  } else if (a.state === 'error') {
-    panel.classList.add('error');
-    msg.textContent = a.message || 'Ошибка агента';
-  } else if (a.state === 'done') {
-    msg.textContent = a.message || 'Готово';
-  } else {
-    msg.textContent = a.message || 'Жду вашего выбора для удаления';
-  }
+  stateLabel.textContent = a.state === 'working' ? 'работает' : a.state === 'error' ? 'ошибка' : 'ждёт';
+  if (a.state === 'working') panel.classList.add('working');
+  if (a.state === 'error') panel.classList.add('error');
+  if (a.state === 'needs_agent') panel.classList.add('needs');
+  msg.textContent = a.message || 'Жду вашего выбора — выберите диск и нажмите «Сканировать»';
+  $('#agentStartBtn').classList.add('hidden');
+  $('#agentAdminBtn').classList.toggle('hidden', !!a.admin);
+  renderHero();
 }
 
 async function startAgent(elevated) {
   try {
     await api('/api/agent/start', { method: 'POST', body: { elevated } });
-    toast(elevated ? 'Запускаю агента от администратора — подтверди UAC' : 'Агент запущен');
+    toast(elevated ? 'Запускаю агента от администратора — подтвердите UAC' : 'Агент запущен');
     setTimeout(pollAgent, 800);
     setTimeout(pollAgent, 2500);
   } catch (err) {
@@ -185,18 +248,612 @@ async function startAgent(elevated) {
   }
 }
 
-/* ------------------------------ actions ------------------------------ */
+/* ------------------------------ tasks ------------------------------ */
+
+function stopTaskPoll() {
+  if (state.poll) clearInterval(state.poll);
+  state.poll = null;
+}
+
+function watchTask(id) {
+  stopTaskPoll();
+  state.poll = setInterval(() => pollTask(id), 700);
+  pollTask(id);
+}
+
+async function pollTask(id) {
+  let task;
+  try {
+    const res = await api('/api/tasks/' + encodeURIComponent(id));
+    task = res.task;
+  } catch (err) {
+    stopTaskPoll();
+    toast('Не удалось получить задачу: ' + err.message, true);
+    return;
+  }
+
+  const prev = state.task ? state.task.status : null;
+  state.task = task;
+  renderAgent();
+
+  if (isFinal(task.status)) {
+    stopTaskPoll();
+    if (prev !== task.status) onTaskFinished(task);
+  }
+}
+
+function onTaskFinished(task) {
+  if (task.type === 'scan') {
+    if (task.status === 'done' && task.result) {
+      applyScan(task.result);
+    } else if (task.status === 'cancelled') {
+      $('#statusLine').textContent = 'Сканирование отменено агентом';
+      renderGroups();
+    } else {
+      toast(task.error || 'Агент не смог просканировать диск', true);
+      renderGroups();
+    }
+  } else {
+    if (task.status === 'done') {
+      applyExecute(task);
+    } else if (task.status === 'needs_agent') {
+      showHandoff(task);
+      toast('Задача с промптом ждёт ИИ-агента');
+    } else if (task.status === 'cancelled') {
+      toast('Задача отменена');
+    } else {
+      toast(task.error || 'Агент не смог выполнить задачу', true);
+    }
+  }
+  loadHistory();
+  refreshStatus(true).catch(() => {});
+}
+
+function applyScan(result) {
+  state.result = result;
+  state.selection.clear();
+  state.promptOpen.clear();
+  state.groupPrompts.clear();
+  state.groupPromptOpen.clear();
+  state.expanded.clear();
+  state.removed.clear();
+
+  state.openGroups.clear();
+  (result.groups || []).forEach((g) => state.openGroups.add(g.id));
+
+  const totals = result.totals || {};
+  const secs = ((result.durationMs || 0) / 1000).toFixed(1).replace('.', ',');
+  $('#statusLine').textContent =
+    `Агент просканировал ${fmtBytes(totals.scannedSize || 0)} · нашёл ${totals.items || 0} ${plural(totals.items || 0, 'пункт', 'пункта', 'пунктов')} ` +
+    `в ${(result.groups || []).length} разделах · кандидатов на ${fmtBytes(totals.candidateSize || 0)} · ${secs} с` +
+    (totals.errors ? ` · ошибок доступа: ${totals.errors}` : '');
+  $('#resultSummary').textContent =
+    `${fmtBytes(totals.candidateSize || 0)} можно освободить · ${totals.items || 0} ${plural(totals.items || 0, 'пункт', 'пункта', 'пунктов')} · выберите нужное`;
+  renderGroups();
+  updateBottom();
+  $('#resultsToolbar').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function applyExecute(task) {
+  const result = task.result || {};
+  const action = task.payload && task.payload.action;
+  const items = (task.payload && task.payload.items) || [];
+
+  if (action === 'move') {
+    items.forEach((i) => state.removed.set(i.path, 'перемещено'));
+    toast(result.error ? result.error : `Перемещено ${result.moved || 0} пунктов в ${result.target || ''}`, !!result.error);
+  } else {
+    items.forEach((i) => {
+      const r = (result.results || []).find((x) => x.path === i.path);
+      if (!r || r.ok) state.removed.set(i.path, 'удалено');
+    });
+    toast(
+      `Удалено ${result.deleted || 0} пунктов · освобождено ${fmtBytes(result.freedBytes || 0)}`,
+      !!result.failed
+    );
+  }
+
+  state.selection.clear();
+  state.promptOpen.clear();
+  renderGroups();
+  updateBottom();
+}
+
+/* ------------------------------ scan ------------------------------ */
+
+async function scan() {
+  if (!state.drive) return toast('Сначала выберите диск', true);
+  if (state.task && isRunning(state.task.status)) return toast('Агент уже занят', true);
+
+  $('#scanBtn').disabled = true;
+  $('#emptyState').classList.add('hidden');
+  $('#statusLine').textContent = 'Передаю задачу агенту…';
+  $('#resultSummary').textContent = `Агент сканирует ${state.drive.letter}: …`;
+
+  try {
+    const res = await api('/api/tasks', {
+      method: 'POST',
+      body: {
+        type: 'scan',
+        payload: {
+          drive: state.drive,
+          prompt: state.globalPrompt.trim()
+        }
+      }
+    });
+    state.task = res.task;
+    state.result = null;
+    state.selection.clear();
+    state.removed.clear();
+    $('#groups').innerHTML = '';
+    $('#handoff').classList.add('hidden');
+    renderAgent();
+    renderGroups();
+    updateBottom();
+    watchTask(res.task.id);
+  } catch (err) {
+    toast(err.message, true);
+    $('#statusLine').textContent = '';
+    renderHero();
+  }
+}
+
+async function cancelTask() {
+  if (!state.task || !isRunning(state.task.status)) return;
+  try {
+    await api('/api/tasks/' + encodeURIComponent(state.task.id) + '/cancel', { method: 'POST' });
+    toast('Отмена запрошена');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+/* ------------------------------ rendering ------------------------------ */
+
+function matchesFilter(item) {
+  if (!state.filter) return true;
+  const q = state.filter.toLowerCase();
+  if ((item.name + ' ' + item.path).toLowerCase().includes(q)) return true;
+  return (item.children || []).some((c) => (c.name + ' ' + c.path).toLowerCase().includes(q));
+}
+
+function tagFor(item) {
+  const tags = [];
+  if (item.safety === 'safe') tags.push('<span class="tag t-safe">безопасно</span>');
+  if (item.safety === 'protected') tags.push('<span class="tag t-sys">защищено</span>');
+  if (item.badge) tags.push(`<span class="tag t-dim">${esc(item.badge)}</span>`);
+  if (item.group === 'empty') tags.push('<span class="tag t-empty">пусто</span>');
+  return tags.join('');
+}
+
+function findItem(path) {
+  if (!state.result) return null;
+  const walk = (nodes) => {
+    for (const n of nodes || []) {
+      if (n.path === path) return n;
+      const found = walk(n.children);
+      if (found) return found;
+    }
+    return null;
+  };
+  for (const g of state.result.groups || []) {
+    const found = walk(g.items);
+    if (found) return found;
+  }
+  return null;
+}
+
+function isUnderSelected(path) {
+  const p = path.toLowerCase();
+  for (const key of state.selection.keys()) {
+    const k = key.toLowerCase();
+    if (p !== k && (p.startsWith(k + '\\') || p.startsWith(k + '/'))) return true;
+  }
+  return false;
+}
+
+function groupPrompt(groupId) {
+  return (state.groupPrompts.get(groupId) || '').trim();
+}
+
+function effectiveNote(sel) {
+  return (sel.note || '').trim() || groupPrompt(sel.group);
+}
+
+function childRows(children, depth) {
+  return (children || [])
+    .map((c) => {
+      const icon = c.kind === 'dir' ? '📁' : '📄';
+      const inner = c.children && c.children.length ? childRows(c.children, depth + 1) : '';
+      return `<div class="child" style="--depth:${depth}">
+        <span class="child-name">${icon} ${esc(c.name)}</span>
+        <span class="child-size" title="${bytesTitle(c.size)}">${fmtBytes(c.size)}</span>
+      </div>${inner}`;
+    })
+    .join('');
+}
+
+function rowHTML(item, depth, groupId) {
+  const selected = state.selection.has(item.path);
+  const entry = state.selection.get(item.path);
+  const nested = !selected && isUnderSelected(item.path);
+  const protectedItem = item.safety === 'protected';
+  const disabled = protectedItem || nested;
+  const removed = state.removed.get(item.path);
+  const open = state.expanded.has(item.path);
+  const prompt = entry ? (entry.note || '').trim() : '';
+  const inherited = !prompt && selected ? groupPrompt(groupId) : '';
+  const openEditor = state.promptOpen.has(item.path);
+  const kids = item.children || [];
+
+  const classes = ['row'];
+  if (selected) classes.push('selected');
+  if (nested) classes.push('nested');
+  if (protectedItem) classes.push('protected');
+  if (removed) classes.push('removed');
+  if (open) classes.push('open');
+
+  return `<div class="${classes.join(' ')}" data-path="${esc(item.path)}" style="--depth:${depth}">
+    <button class="row-chev" data-expand="${esc(item.path)}" title="${kids.length ? 'Показать содержимое' : ''}">
+      ${kids.length ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg>' : ''}
+    </button>
+    <input class="row-check" type="checkbox" data-check="${esc(item.path)}"
+      ${selected ? 'checked' : ''} ${disabled ? 'disabled' : ''}
+      title="${protectedItem ? 'Защищённый системный путь' : nested ? 'Уже внутри выбранной папки' : ''}">
+    <div class="row-main">
+      <div class="row-name">${esc(item.name)}${tagFor(item)}${removed ? `<span class="tag t-ok">${esc(removed)}</span>` : ''}</div>
+      <div class="row-path">${esc(item.path)}</div>
+      <div class="row-prompt-text ${prompt ? '' : 'hidden'}" data-prompt-text="${esc(item.path)}">${prompt ? '✎ ' + esc(prompt) : ''}</div>
+      ${inherited && !prompt ? '<div class="row-prompt-text inherited">✎ промпт раздела: ' + esc(inherited) + '</div>' : ''}
+    </div>
+    <div class="row-size" title="${bytesTitle(item.size)}">${fmtBytes(item.size)}</div>
+    <button class="prompt-btn ${prompt ? 'has' : ''}" data-prompt="${esc(item.path)}"
+      title="Промпт к этому пункту: что именно сделать">${prompt ? '✎ промпт' : '+ промпт'}</button>
+  </div>
+  ${open && kids.length ? `<div class="children">${childRows(kids, depth + 1)}</div>` : ''}
+  ${openEditor && selected ? `<div class="prompt-editor" style="--depth:${depth}">
+      <label>Промпт для агента по этому пункту</label>
+      <textarea data-note-input="${esc(item.path)}" rows="2" placeholder="Например: удалить только эту игру; сохранения и настройки не трогать">${esc(prompt)}</textarea>
+      <div class="hint">Промпт уйдёт агенту вместе с выбранным пунктом. Если в нём есть особые условия, агент не будет действовать вслепую.</div>
+      <button class="small ghost" data-prompt-close="${esc(item.path)}">Готово</button>
+    </div>` : ''}`;
+}
+
+function groupPromptEditorHTML(group) {
+  const value = state.groupPrompts.get(group.id) || '';
+  return `<div class="group-prompt-editor" data-group-prompt-editor="${esc(group.id)}">
+    <label>Промпт для всего раздела «${esc(group.title)}»</label>
+    <textarea data-group-prompt-input="${esc(group.id)}" rows="2"
+      placeholder="Например: удалить только недокачанные игры; сохранения и настройки не трогать">${esc(value)}</textarea>
+    <div class="hint">Применится ко всем выбранным пунктам раздела, у которых нет своего промпта.</div>
+  </div>`;
+}
+
+function renderGroups() {
+  const root = $('#groups');
+  if (!state.result) {
+    root.innerHTML = '';
+    $('#emptyState').classList.remove('hidden');
+    return;
+  }
+  $('#emptyState').classList.add('hidden');
+
+  const parts = [];
+  for (const g of state.result.groups || []) {
+    const items = (g.items || []).filter(matchesFilter);
+    if (!items.length) continue;
+    const open = state.openGroups.has(g.id);
+    const note = state.groupPrompts.get(g.id) || '';
+    const editorOpen = state.groupPromptOpen.has(g.id) || !!note;
+    const shownSize = items.reduce((s, i) => s + (i.size || 0), 0);
+    const selectable = items.filter((i) => i.safety !== 'protected');
+    const checked = selectable.filter((i) => state.selection.has(i.path)).length;
+    const allChecked = selectable.length > 0 && checked === selectable.length;
+
+    parts.push(`<section class="group ${open ? 'open' : ''}" data-group="${esc(g.id)}">
+      <div class="group-head" data-group-head="${esc(g.id)}">
+        <span class="group-chev">▶</span>
+        <span class="group-ico">${g.icon || '📁'}</span>
+        <span class="group-title"><b>${esc(g.title)} ${note ? '<span class="tag t-prompt">✎ промпт раздела</span>' : ''}</b><span>${esc(g.desc)}</span></span>
+        <span class="group-size">${fmtBytes(shownSize)}<small>${items.length} поз.</small></span>
+        <button class="prompt-btn ${note ? 'has' : ''}" data-group-prompt="${esc(g.id)}" title="Промпт ко всему разделу">${note ? '✎ раздел' : '+ промпт'}</button>
+        <span class="group-check"><input type="checkbox" data-group-check="${esc(g.id)}"
+          ${allChecked ? 'checked' : ''} ${selectable.length ? '' : 'disabled'}></span>
+      </div>
+      ${editorOpen ? groupPromptEditorHTML(g) : ''}
+      <div class="group-body">${open ? items.map((i) => rowHTML(i, 0, g.id)).join('') : ''}</div>
+    </section>`);
+  }
+
+  root.innerHTML = parts.join('');
+  updateGroupChecks();
+  updateBottom();
+}
+
+function updateGroupChecks() {
+  if (!state.result) return;
+  for (const g of state.result.groups || []) {
+    const box = document.querySelector(`input[data-group-check="${CSS.escape(g.id)}"]`);
+    if (!box) continue;
+    const items = (g.items || []).filter(matchesFilter).filter((i) => i.safety !== 'protected');
+    const checked = items.filter((i) => state.selection.has(i.path)).length;
+    box.checked = items.length > 0 && checked === items.length;
+    box.indeterminate = checked > 0 && checked < items.length;
+  }
+}
+
+/* ------------------------------ selection ------------------------------ */
+
+function setSelection(path, on) {
+  if (on) {
+    if (isUnderSelected(path)) {
+      toast('Этот путь уже внутри выбранной папки', true);
+      return;
+    }
+    for (const key of [...state.selection.keys()]) {
+      const k = key.toLowerCase();
+      if (k !== path.toLowerCase() && (k.startsWith(path.toLowerCase() + '\\') || k.startsWith(path.toLowerCase() + '/'))) {
+        state.selection.delete(key);
+        state.promptOpen.delete(key);
+      }
+    }
+    const item = findItem(path);
+    if (!item) return;
+    state.selection.set(path, {
+      path,
+      name: item.name,
+      size: item.size,
+      group: item.group,
+      note: (state.selection.get(path) || {}).note || ''
+    });
+  } else {
+    state.selection.delete(path);
+    state.promptOpen.delete(path);
+  }
+  updateBottom();
+  renderGroups();
+}
+
+function updateBottom() {
+  const items = [...state.selection.values()];
+  const total = items.reduce((s, i) => s + (i.size || 0), 0);
+  $('#selSize').textContent = fmtBytes(total);
+  $('#selCount').textContent = `${items.length} ${plural(items.length, 'пункт', 'пункта', 'пунктов')}`;
+
+  const ownPrompts = items.filter((i) => (i.note || '').trim()).length;
+  const groups = new Set(items.map((i) => i.group).filter((id) => groupPrompt(id)));
+  const bits = [];
+  if (ownPrompts) bits.push(`промптов к пунктам: ${ownPrompts}`);
+  if (groups.size) bits.push(`разделов с промптом: ${groups.size}`);
+  $('#selPrompts').textContent = bits.join(' · ');
+
+  const running = state.task && isRunning(state.task.status);
+  const disabled = !items.length || running;
+  $('#deleteBtn').disabled = disabled;
+  $('#moveBtn').disabled = disabled;
+  $('#customBtn').disabled = disabled;
+
+  $('#bottomBar').classList.toggle('hidden', !state.result && !items.length);
+}
+
+/* ------------------------------ action modal ------------------------------ */
+
+function openActionModal(action) {
+  const items = [...state.selection.values()].map((i) => ({ ...i, note: effectiveNote(i) }));
+  if (!items.length) return;
+  const total = items.reduce((s, i) => s + i.size, 0);
+
+  const titles = {
+    delete: 'Передать агенту на удаление?',
+    move: 'Переместить выбранное агентом?',
+    custom: 'Своя задача для агента'
+  };
+  const infos = {
+    delete: 'Агент удалит выбранные пункты. С промптами он сначала уточнит, что именно убрать, и не будет действовать вслепую.',
+    move: 'Агент перенесёт выбранные пункты в одну папку. Пути проверяются на защиту и вложенность.',
+    custom: 'Опишите задачу словами: удалить часть, переместить, разобрать папку, оставить исходники. Агент выполнит её и вернёт отчёт.'
+  };
+  const confirmLabel = action === 'custom' ? 'Создать задачу' : 'Передать агенту';
+
+  const extra =
+    action === 'delete'
+      ? `<div class="mode-row">
+          <label><input type="radio" name="mode" value="recycle" checked> В корзину (можно восстановить)</label>
+          <label><input type="radio" name="mode" value="permanent"> Удалить навсегда</label>
+        </div>`
+      : action === 'move'
+        ? `<label class="confirm-label">Папка назначения
+            <input id="moveTarget" autocomplete="off" placeholder="D:\\Sorted" value="${esc((state.drive && state.drive.root ? state.drive.root : 'D:\\') + 'Sorted')}">
+          </label>`
+        : `<label class="confirm-label">Задача агенту
+            <textarea class="comment" id="customPrompt" rows="3" placeholder="Например: оставь исходники, удали только node_modules и build; или собери все установщики в D:\\Installers">${esc(state.globalPrompt)}</textarea>
+          </label>`;
+
+  const modal = document.createElement('div');
+  modal.className = 'modal-back';
+  modal.innerHTML = `<div class="modal">
+    <div class="modal-head">
+      <h2>${titles[action]}</h2>
+      <button class="close-x" data-close>×</button>
+    </div>
+    <div class="modal-body">
+      <div class="info-box">${infos[action]}</div>
+      <div class="sum-list">
+        ${items.map((i) => `<div class="sum-item">
+          <span class="p">${esc(i.path)}${i.note ? `<div class="sum-note">✎ ${esc(i.note)}</div>` : ''}</span>
+          <span class="s">${fmtBytes(i.size)}</span>
+        </div>`).join('')}
+      </div>
+      ${extra}
+      <label class="confirm-label">Комментарий / промпт к задаче (необязательно)
+        <textarea class="comment" id="modalComment" rows="2" placeholder="Например: не трогать сохранения; удалить только пересоздаваемое">${esc(state.globalPrompt)}</textarea>
+      </label>
+      <label class="confirm-label">Напишите <b>УДАЛИТЬ</b>, чтобы подтвердить
+        <input id="confirmInput" autocomplete="off" placeholder="УДАЛИТЬ">
+      </label>
+      <div class="warn-box">Итого: ${items.length} поз. · ${fmtBytes(total)}. Действие выполняет агент.</div>
+    </div>
+    <div class="modal-foot">
+      <button data-close>Отмена</button>
+      <button class="danger" id="confirmGo" disabled>${confirmLabel}</button>
+    </div>
+  </div>`;
+
+  $('#modalRoot').appendChild(modal);
+
+  const close = () => modal.remove();
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal || e.target.closest('[data-close]')) close();
+  });
+
+  const input = modal.querySelector('#confirmInput');
+  const go = modal.querySelector('#confirmGo');
+  input.addEventListener('input', () => {
+    go.disabled = input.value.trim().toUpperCase() !== 'УДАЛИТЬ';
+  });
+  input.focus();
+
+  go.addEventListener('click', async () => {
+    if (go.disabled) return;
+    const comment = modal.querySelector('#modalComment').value.trim();
+    const mode = action === 'delete' ? modal.querySelector('input[name=mode]:checked').value : 'recycle';
+    const target = action === 'move' ? modal.querySelector('#moveTarget').value.trim() : '';
+    const custom = action === 'custom' ? modal.querySelector('#customPrompt').value.trim() : '';
+    const prompt = [custom, comment].filter(Boolean).join('\n');
+
+    if (action === 'move' && !target) return toast('Укажите папку назначения', true);
+    if (action === 'custom' && !prompt) return toast('Опишите задачу агенту', true);
+
+    go.disabled = true;
+    go.textContent = 'Передаю…';
+    try {
+      const res = await api('/api/tasks', {
+        method: 'POST',
+        body: {
+          type: 'execute',
+          confirm: 'DELETE',
+          payload: {
+            action,
+            mode,
+            target,
+            prompt,
+            drive: state.drive,
+            driveRoot: state.drive ? state.drive.root : undefined,
+            items
+          }
+        }
+      });
+      close();
+      state.task = res.task;
+      state.handoff = null;
+      $('#handoff').classList.add('hidden');
+      renderAgent();
+      updateBottom();
+      toast(res.worker && res.worker.started ? 'Задача передана — агент запущен' : 'Задача передана агенту');
+      if (res.blocked && res.blocked.length) toast(`Защищено путей: ${res.blocked.length}`, true);
+      watchTask(res.task.id);
+    } catch (err) {
+      toast(err.message, true);
+      go.disabled = false;
+      go.textContent = confirmLabel;
+    }
+  });
+}
+
+/* ------------------------------ handoff ------------------------------ */
+
+function taskText(task) {
+  const p = task.payload || {};
+  const lines = [`Задача CleanerAI #${task.id}`, `Тип: ${task.type === 'scan' ? 'сканирование' : 'выполнение'}`];
+  if (p.action) lines.push(`Действие: ${p.action}`);
+  if (p.prompt) lines.push(`Промпт: ${p.prompt}`);
+  if (p.target) lines.push(`Куда: ${p.target}`);
+  if (p.mode) lines.push(`Режим: ${p.mode === 'permanent' ? 'навсегда' : 'в корзину'}`);
+  if (p.items && p.items.length) {
+    lines.push('', 'Пункты:');
+    p.items.forEach((i) => {
+      lines.push(`- ${i.path} (${fmtBytes(i.size)})`);
+      if (i.note) lines.push(`  промпт: ${i.note}`);
+    });
+  }
+  lines.push('', 'Прочитай AGENTS.md, выполни задачу и закрой её через POST /api/tasks/' + task.id + '/result');
+  return lines.join('\n');
+}
+
+function showHandoff(task) {
+  state.handoff = task;
+  const p = task.payload || {};
+  $('#handoffBody').innerHTML = `<div class="handoff-prompt">${esc(p.prompt || 'Без текстового промпта')}</div>
+    <div class="muted">Пунктов: ${(p.items || []).length} · ${fmtBytes((p.items || []).reduce((s, i) => s + (i.size || 0), 0))}</div>`;
+  $('#handoff').classList.remove('hidden');
+  $('#handoff').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function copyText(text, okMessage) {
+  const done = () => toast(okMessage);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+    done();
+  } catch {
+    toast('Не удалось скопировать', true);
+  }
+  ta.remove();
+}
+
+/* ------------------------------ presets ------------------------------ */
+
+function applyPreset(kind) {
+  if (!state.result) return;
+  if (kind === 'clear') {
+    state.selection.clear();
+    state.promptOpen.clear();
+  } else {
+    for (const g of state.result.groups || []) {
+      for (const item of g.items || []) {
+        if (item.safety === 'protected') continue;
+        const take = kind === 'safe' ? item.safety === 'safe' : kind === 'big' ? item.size >= 1073741824 : false;
+        if (!take) continue;
+        if (!state.selection.has(item.path) && !isUnderSelected(item.path)) {
+          state.selection.set(item.path, {
+            path: item.path,
+            name: item.name,
+            size: item.size,
+            group: item.group,
+            note: ''
+          });
+        }
+      }
+    }
+  }
+  updateBottom();
+  renderGroups();
+}
+
+/* ------------------------------ system actions ------------------------------ */
 
 function renderActions() {
   const actions = (state.status && state.status.actions) || [];
-  const admin = state.status && state.status.admin;
+  const admin = !!(state.status && state.status.admin);
   $('#actions').innerHTML = actions
     .map((a) => {
       const locked = a.admin && !admin;
       return `<div class="action">
         <b>${esc(a.title)} ${a.admin ? '<span class="tag t-warn">админ</span>' : ''}</b>
         <span>${esc(a.desc)}</span>
-        <button class="small ${a.danger === 'medium' ? 'ghost' : ''}" data-action="${esc(a.id)}" ${locked ? 'title="Нужны права администратора"' : ''}>Выполнить</button>
+        <button class="small ${a.danger === 'medium' ? 'ghost' : ''}" data-action="${esc(a.id)}"
+          ${locked ? 'title="Нужны права администратора"' : ''}>Выполнить</button>
       </div>`;
     })
     .join('');
@@ -215,594 +872,10 @@ async function runAction(id) {
   }
 }
 
-/* ------------------------------ scan ------------------------------ */
-
-function closeScan() {
-  if (state.es) {
-    state.es.close();
-    state.es = null;
-  }
-  state.scanning = false;
-  $('#scanbar').classList.add('hidden');
-}
-
-function scan() {
-  if (!state.drive) return toast('Сначала выбери диск', true);
-  closeScan();
-
-  state.scanning = true;
-  state.result = null;
-  state.selection.clear();
-  state.expanded.clear();
-  state.notesOpen.clear();
-  state.noteOn.clear();
-  state.groupNotes.clear();
-  state.groupNotesOpen.clear();
-  state.groupNoteOn.clear();
-  state.childrenCache.clear();
-  state.openGroups.clear();
-  state.deleted.clear();
-  state.request = null;
-  renderRequest();
-  renderGroups();
-  $('#emptyState').classList.add('hidden');
-  $('#scanbar').classList.remove('hidden');
-  $('#scanCurrent').textContent = '';
-  $('#scanTitle').textContent = `Сканирование ${state.drive.letter}: …`;
-  $('#scanBar').style.width = '0%';
-  $('#statusLine').textContent = '';
-  updateBottom();
-
-  const params = new URLSearchParams({
-    drive: state.drive.letter,
-    depth: $('#depth').value,
-    includeSystem: $('#includeSystem').checked ? '1' : '0'
-  });
-
-  const es = new EventSource('/api/scan?' + params.toString());
-  state.es = es;
-
-  es.onmessage = (event) => {
-    let msg;
-    try {
-      msg = JSON.parse(event.data);
-    } catch {
-      return;
-    }
-
-    if (msg.type === 'start') {
-      $('#scanTitle').textContent = `Сканирование ${msg.drive.letter}: (${msg.options.depth} ур.)`;
-    } else if (msg.type === 'progress') {
-      const pct = msg.total ? Math.round((msg.completed / msg.total) * 100) : 0;
-      $('#scanBar').style.width = pct + '%';
-      $('#scanTitle').textContent = `Сканирование: ${msg.completed} из ${msg.total} объектов (${pct}%)`;
-      if (msg.current) $('#scanCurrent').textContent = msg.current;
-    } else if (msg.type === 'done') {
-      state.result = msg.result;
-      closeScan();
-      finishScan();
-    } else if (msg.type === 'cancelled') {
-      closeScan();
-      $('#statusLine').textContent = 'Сканирование отменено';
-    } else if (msg.type === 'error') {
-      closeScan();
-      toast(msg.message || 'Ошибка сканирования', true);
-    }
-  };
-
-  es.onerror = () => {
-    if (state.scanning) {
-      closeScan();
-      toast('Соединение со сканером потеряно', true);
-    }
-  };
-}
-
-function finishScan() {
-  const r = state.result;
-  if (!r) return;
-
-  r.groups.forEach((g) => {
-    if (g.id !== 'system') state.openGroups.add(g.id);
-    // Show subpoints for small directories by default.
-    g.items.forEach((item) => {
-      if (item.children && item.children.length && item.children.length <= 12) {
-        state.expanded.add(item.path);
-      }
-    });
-  });
-
-  const secs = (r.durationMs / 1000).toFixed(1).replace('.', ',');
-  $('#statusLine').textContent =
-    `Просканировано ${fmtBytes(r.totals.size)} · ${r.totals.items} объектов верхнего уровня · ` +
-    `${r.totals.files.toLocaleString('ru-RU')} файлов · ${secs} с` +
-    (r.totals.skipped ? ` · системных пропущено: ${r.totals.skipped}` : '') +
-    (r.totals.errors ? ` · ошибок доступа: ${r.totals.errors}` : '');
-
-  renderGroups();
-  updateBottom();
-}
-
-/* ------------------------------ tree rendering ------------------------------ */
-
-function matchesFilter(item) {
-  if (state.minSize && item.size < state.minSize) return false;
-  if (!state.filter) return true;
-  const q = state.filter.toLowerCase();
-  const self = (item.name + ' ' + item.path).toLowerCase().includes(q);
-  if (self) return true;
-  return (item.children || []).some((c) => (c.name + ' ' + c.path).toLowerCase().includes(q));
-}
-
-function childrenOf(node) {
-  if (node.children && node.children.length) return node.children;
-  return state.childrenCache.get(node.path) || [];
-}
-
-function isUnderSelected(path) {
-  const p = path.toLowerCase();
-  for (const key of state.selection.keys()) {
-    const k = key.toLowerCase();
-    if (p !== k && (p.startsWith(k + '\\') || p.startsWith(k + '/'))) return true;
-  }
-  return false;
-}
-
-function findNode(path) {
-  if (!state.result) return null;
-  const walk = (nodes) => {
-    for (const n of nodes) {
-      if (n.path === path) return n;
-      const found = walk(n.children || []);
-      if (found) return found;
-    }
-    return null;
-  };
-  for (const g of state.result.groups) {
-    const n = walk(g.items);
-    if (n) return n;
-  }
-  return null;
-}
-
-function findGroupId(path) {
-  if (!state.result) return null;
-  const target = path.toLowerCase();
-  const contains = (node) => {
-    const p = node.path.toLowerCase();
-    if (p === target) return true;
-    if (!target.startsWith(p + '\\')) return false;
-    return (node.children || []).some(contains);
-  };
-  for (const g of state.result.groups) {
-    if (g.items.some(contains)) return g.id;
-  }
-  return null;
-}
-
-function groupNoteFor(groupId) {
-  return (state.groupNotes.get(groupId) || '').trim();
-}
-
-function effectiveNote(entry) {
-  return (entry.note || '').trim() || groupNoteFor(entry.groupId);
-}
-
-function tagsFor(node, groupId) {
-  const tags = [];
-  if (node.skipped) tags.push(['t-dim', 'пропущено']);
-  if (node.meta) {
-    if (node.meta.safety === 'safe') tags.push(['t-safe', 'безопасно']);
-    if (node.meta.safety === 'protected') tags.push(['t-sys', 'защищено']);
-    if (node.meta.suggested && node.meta.safety !== 'safe') tags.push(['t-safe', 'рекомендуется']);
-  }
-  if (groupId === 'empty') tags.push(['t-empty', 'пусто']);
-  if (node.errors > 0) tags.push(['t-warn', `нет доступа: ${node.errors}`]);
-  if (node.kind === 'link') tags.push(['t-dim', 'ссылка']);
-  if (!node.meta && node.flag) {
-    const map = { cache: ['t-safe', 'кэш'], ai: ['t-media', 'ИИ'], dev: ['t-warn', 'код'], games: ['t-media', 'игра'], system: ['t-sys', 'система'], empty: ['t-empty', 'пусто'] };
-    if (map[node.flag]) tags.push(map[node.flag]);
-  }
-  return tags.map(([cls, label]) => `<span class="tag ${cls}">${esc(label)}</span>`).join('');
-}
-
-function rowHTML(node, depth, groupId) {
-  const selected = state.selection.has(node.path);
-  const nested = !selected && isUnderSelected(node.path);
-  const protectedItem = !!(node.meta && node.meta.safety === 'protected');
-  const disabled = protectedItem || node.skipped || nested;
-  const open = state.expanded.has(node.path);
-  const kids = childrenOf(node);
-  const expandable = kids.length > 0 || (node.kind === 'dir' && node.size > 0 && !node.skipped);
-
-  const classes = ['row'];
-  if (selected) classes.push('selected');
-  if (nested) classes.push('nested');
-  if (protectedItem) classes.push('protected');
-  if (state.deleted.has(node.path)) classes.push('deleted');
-  if (open) classes.push('open');
-
-  const selectedEntry = state.selection.get(node.path);
-  const itemNote = selectedEntry ? (selectedEntry.note || '').trim() : '';
-  const inherited = selectedEntry && !itemNote ? groupNoteFor(selectedEntry.groupId) : '';
-  const noteTag = itemNote
-    ? '<span class="tag t-warn">✎ объяснение</span>'
-    : inherited
-      ? '<span class="tag t-warn">✎ раздел подписан</span>'
-      : '';
-
-  return `<div class="${classes.join(' ')}" data-path="${esc(node.path)}" style="--depth:${depth}">
-    <button class="row-chev" data-expand="${esc(node.path)}" title="${expandable ? 'Развернуть' : ''}">
-      ${expandable ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg>' : ''}
-    </button>
-    <input class="row-check" type="checkbox" data-check="${esc(node.path)}"
-      ${selected ? 'checked' : ''} ${disabled ? 'disabled' : ''}
-      title="${protectedItem ? 'Защищённый системный путь' : node.skipped ? 'Не сканировалось' : nested ? 'Уже внутри выбранной папки' : ''}">
-    <div class="row-main">
-      <div class="row-name">${esc(node.name)}${tagsFor(node, groupId)}${noteTag}</div>
-      <div class="row-path">${esc(node.path)}</div>
-    </div>
-    <div class="row-size" title="${bytesTitle(node.size)}">${fmtBytes(node.size)}</div>
-    <button class="row-note-btn ${state.notesOpen.has(node.path) ? 'active' : ''}" data-note="${esc(node.path)}"
-      title="Подписать объяснение: что именно удалить, а что оставить">✎</button>
-  </div>`;
-}
-
-function noteEditorHTML(node, depth) {
-  const sel = state.selection.get(node.path);
-  const value = sel ? sel.note : '';
-  const enabled = state.noteOn.has(node.path) || !!value.trim();
-  return `<div class="note-editor" data-note-editor="${esc(node.path)}" style="--depth:${depth}">
-    <label class="check note-toggle">
-      <input type="checkbox" data-note-enabled="${esc(node.path)}" ${enabled ? 'checked' : ''}>
-      Подписать объяснение для агента
-    </label>
-    <textarea data-note-input="${esc(node.path)}" ${enabled ? '' : 'disabled'} placeholder="Например: удалить только node_modules и build; исходники не трогать">${esc(value)}</textarea>
-    <div class="hint">С объяснением заявку выполняет ИИ-агент: он не удалит папку целиком, а разберётся, что именно можно убрать, а что пересоздастся само.</div>
-  </div>`;
-}
-
-function renderNode(node, depth, groupId) {
-  let html = rowHTML(node, depth, groupId);
-  if (state.expanded.has(node.path)) {
-    const kids = childrenOf(node);
-    if (kids.length) {
-      html += kids.map((c) => renderNode(c, depth + 1, groupId)).join('');
-    } else if (state.loadingPath === node.path) {
-      html += `<div class="row" style="--depth:${depth + 1}"><div class="row-main muted">Загрузка подпапок…</div></div>`;
-    }
-  }
-  if (state.notesOpen.has(node.path) && state.selection.has(node.path)) {
-    html += noteEditorHTML(node, depth);
-  }
-  return html;
-}
-
-function groupNoteEditorHTML(group) {
-  const note = state.groupNotes.get(group.id) || '';
-  const enabled = state.groupNoteOn.has(group.id) || !!note.trim();
-  return `<div class="group-note-editor" data-group-note-editor="${esc(group.id)}">
-    <label class="check note-toggle">
-      <input type="checkbox" data-group-note-enabled="${esc(group.id)}" ${enabled ? 'checked' : ''}>
-      Подписать объяснение для всего раздела
-    </label>
-    <textarea data-group-note-input="${esc(group.id)}" ${enabled ? '' : 'disabled'}
-      placeholder="Например: в этом разделе удаляй только кэш и сборочный мусор; исходники и конфиги не трогать">${esc(note)}</textarea>
-    <div class="hint">Подпись раздела применится ко всем выбранным пунктам, у которых нет своего объяснения. Такой заявкой занимается ИИ-агент.</div>
-  </div>`;
-}
-
-function renderGroups() {
-  const root = $('#groups');
-  if (!state.result) {
-    root.innerHTML = '';
-    $('#emptyState').classList.remove('hidden');
-    return;
-  }
-  $('#emptyState').classList.add('hidden');
-
-  const parts = [];
-  for (const g of state.result.groups) {
-    const items = g.items.filter(matchesFilter);
-    if (!items.length) continue;
-    const open = state.openGroups.has(g.id);
-    const shownSize = items.reduce((s, i) => s + i.size, 0);
-    const allSelected = items.length > 0 && items.every((i) => state.selection.has(i.path));
-    const sectionNote = groupNoteFor(g.id);
-    const sectionTag = sectionNote ? '<span class="tag t-warn">✎ раздел подписан</span>' : '';
-    parts.push(`<section class="group ${open ? 'open' : ''}" data-group="${esc(g.id)}">
-      <div class="group-head" data-group-head="${esc(g.id)}">
-        <span class="group-chev">▶</span>
-        <span class="group-ico">${g.icon}</span>
-        <span class="group-title"><b>${esc(g.title)}${sectionTag}</b><span>${esc(g.desc)}</span></span>
-        <span class="group-size">${fmtBytes(shownSize)}<small>${items.length} поз.</small></span>
-        <button class="group-note-btn ${state.groupNotesOpen.has(g.id) ? 'active' : ''}" data-group-note="${esc(g.id)}"
-          title="Подписать объяснение для всего раздела">✎</button>
-        <span class="group-check"><input type="checkbox" data-group-check="${esc(g.id)}" ${allSelected ? 'checked' : ''} ${items.some((i) => !(i.meta && i.meta.safety === 'protected') && !i.skipped) ? '' : 'disabled'}></span>
-      </div>
-      ${open && state.groupNotesOpen.has(g.id) ? groupNoteEditorHTML(g) : ''}
-      <div class="group-body">${open ? items.map((i) => renderNode(i, 0, g.id)).join('') : ''}</div>
-    </section>`);
-  }
-
-  root.innerHTML = parts.join('');
-  updateGroupChecks();
-  updateBottom();
-}
-
-function updateGroupChecks() {
-  if (!state.result) return;
-  for (const g of state.result.groups) {
-    const box = document.querySelector(`input[data-group-check="${CSS.escape(g.id)}"]`);
-    if (!box) continue;
-    const items = g.items.filter(matchesFilter);
-    const selectable = items.filter((i) => !(i.meta && i.meta.safety === 'protected') && !i.skipped);
-    const checked = selectable.filter((i) => state.selection.has(i.path)).length;
-    box.checked = selectable.length > 0 && checked === selectable.length;
-    box.indeterminate = checked > 0 && checked < selectable.length;
-  }
-}
-
-/* ------------------------------ selection ------------------------------ */
-
-function setSelection(path, on) {
-  if (on) {
-    if (isUnderSelected(path)) {
-      toast('Эта папка уже внутри выбранной — отдельно не нужно', true);
-      return;
-    }
-    for (const key of [...state.selection.keys()]) {
-      if (key !== path && key.toLowerCase().startsWith(path.toLowerCase() + '\\')) {
-        state.selection.delete(key);
-        state.notesOpen.delete(key);
-        state.noteOn.delete(key);
-      }
-    }
-    const node = findNode(path);
-    const groupId = findGroupId(path);
-    state.selection.set(path, {
-      path,
-      name: node ? node.name : path.split('\\').pop(),
-      size: node ? node.size : 0,
-      groupId,
-      note: (state.selection.get(path) || {}).note || groupNoteFor(groupId)
-    });
-  } else {
-    state.selection.delete(path);
-  }
-  updateBottom();
-  renderGroups();
-}
-
-function updateBottom() {
-  const items = [...state.selection.values()];
-  const total = items.reduce((s, i) => s + (i.size || 0), 0);
-  $('#selSize').textContent = fmtBytes(total);
-  $('#selCount').textContent = `${items.length} поз.`;
-  $('#deleteBtn').disabled = items.length === 0;
-
-  const target = state.target || 0;
-  const targetBytes = target * 1073741824;
-  const bar = $('#targetBar');
-  const txt = $('#targetText');
-  if (targetBytes > 0) {
-    bar.style.width = Math.min(100, (total / targetBytes) * 100) + '%';
-    if (total >= targetBytes) {
-      txt.textContent = `Цель достигнута ✓ · свободно станет ${fmtBytes(((state.drive && state.drive.free) || 0) + total)}`;
-    } else {
-      txt.textContent = `${fmtGB(total)} из ${target} ГБ · свободно станет ${fmtBytes(((state.drive && state.drive.free) || 0) + total)}`;
-    }
-  } else {
-    bar.style.width = '0%';
-    txt.textContent = state.drive ? `Свободно на ${state.drive.letter}: ${fmtBytes(state.drive.free)}` : '';
-  }
-  $('#bottomBar').classList.toggle('hidden', !state.result && state.selection.size === 0);
-}
-
-/* ------------------------------ request panel ------------------------------ */
-
-function renderRequest() {
-  $$('.request-panel').forEach((el) => el.remove());
-  if (!state.request) return;
-  const r = state.request;
-  const labels = {
-    pending: 'ожидает агента',
-    working: 'агент удаляет',
-    done: 'готово',
-    failed: 'ошибка',
-    needs_agent: 'нужен ИИ-агент'
-  };
-  const panel = document.createElement('div');
-  panel.className = 'request-panel';
-  panel.innerHTML = `<div class="rp-head">
-      <b>Заявка #${esc(r.id)}</b>
-      <span class="rp-status ${esc(r.status)}">${labels[r.status] || esc(r.status)}</span>
-      <span class="muted">${r.totalCount} поз. · ${fmtBytes(r.totalSize)}</span>
-    </div>
-    <div class="rp-body" id="rpBody"></div>
-    <div class="rp-actions">
-      <button class="small" id="copyRequestBtn">Скопировать для агента</button>
-      <button class="small ghost" id="refreshRequestBtn">Обновить</button>
-    </div>`;
-  const viewport = $('#viewport');
-  viewport.insertBefore(panel, $('#groups'));
-
-  const body = $('#rpBody');
-  if (r.status === 'pending') body.textContent = 'Заявка создана, агент вот-вот её заберёт…';
-  else if (r.status === 'working') body.textContent = 'Агент удаляет выбранное. Не закрывай окно.';
-  else if (r.status === 'done') body.textContent = `Удалено ${r.result ? r.result.deleted : '?'} · освобождено ${fmtBytes(r.result ? r.result.freedBytes : 0)}`;
-  else if (r.status === 'needs_agent') body.textContent = `Есть уточнения — автоматическое удаление остановлено. Скажи агенту: «выполни заявку ${r.id}».`;
-  else body.textContent = r.error || 'Агент не смог выполнить заявку.';
-
-  $('#refreshRequestBtn').onclick = () => pollRequest(r.id, true);
-  $('#copyRequestBtn').onclick = () => copyText(requestForAgent(r), 'Заявка скопирована — вставь в чат агенту');
-}
-
-async function copyText(text, okMessage) {
-  try {
-    await navigator.clipboard.writeText(text);
-    toast(okMessage);
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand('copy');
-    ta.remove();
-    toast(okMessage);
-  }
-}
-
-function requestForAgent(r) {
-  const lines = [
-    `Заявка CleanerAI #${r.id}`,
-    `Режим: ${r.mode === 'permanent' ? 'удалить навсегда' : 'в корзину'}`,
-    `Позиций: ${r.totalCount}, суммарно ${fmtBytes(r.totalSize)}`,
-    `Статус: ${r.status}`,
-    ''
-  ];
-  if (r.note) lines.push('Общий комментарий: ' + r.note, '');
-  lines.push('Элементы:');
-  (state.requestItems || []).forEach((it) => {
-    lines.push(`- ${it.path} (${fmtBytes(it.size)})`);
-    if (it.note) lines.push(`  уточнение: ${it.note}`);
-  });
-  return lines.join('\n');
-}
-
-async function pollRequest(id, force) {
-  try {
-    const res = await api('/api/agent/requests/' + encodeURIComponent(id));
-    const req = res.request;
-    const prev = state.request ? state.request.status : null;
-    state.request = req;
-    renderRequest();
-    if (req.status !== prev && (req.status === 'done' || req.status === 'failed' || req.status === 'needs_agent')) {
-      clearInterval(state.requestPoll);
-      state.requestPoll = null;
-      if (req.status === 'done') {
-        toast(`Агент удалил ${req.result.deleted} поз. · освобождено ${fmtBytes(req.result.freedBytes)}`);
-        (state.requestItems || []).forEach((it) => {
-          state.deleted.add(it.path);
-          state.selection.delete(it.path);
-          state.notesOpen.delete(it.path);
-          state.noteOn.delete(it.path);
-        });
-        renderGroups();
-        updateBottom();
-        refreshStatus(true).catch(() => {});
-      } else if (req.status === 'needs_agent') {
-        toast('Заявка с уточнениями ждёт ИИ-агента');
-      } else {
-        toast('Агент не смог выполнить заявку', true);
-      }
-      loadHistory();
-    }
-  } catch (err) {
-    if (force) toast(err.message, true);
-  }
-}
-
-/* ------------------------------ delete modal ------------------------------ */
-
-function openDeleteModal() {
-  const items = [...state.selection.values()].map((i) => ({ ...i, note: effectiveNote(i) }));
-  if (!items.length) return;
-  const total = items.reduce((s, i) => s + i.size, 0);
-  const hasNotes = items.some((i) => i.note && i.note.trim());
-
-  const modal = document.createElement('div');
-  modal.className = 'modal-back';
-  modal.innerHTML = `<div class="modal">
-    <div class="modal-head">
-      <h2>Передать агенту на удаление?</h2>
-      <button class="close-x" data-close>×</button>
-    </div>
-    <div class="modal-body">
-      <div class="info-box">
-        Агент получит список и удалит выбранное. ${hasNotes ? 'К заявке приложены уточнения — агент разберётся, что удалять, а что оставить.' : 'Уточнения можно добавить к каждому пункту.'}
-      </div>
-      <div class="sum-list">
-        ${items.map((i) => `<div class="sum-item">
-          <span class="p">${esc(i.path)}${i.note ? `<div class="sum-note">✎ ${esc(i.note)}</div>` : ''}</span>
-          <span class="s">${fmtBytes(i.size)}</span>
-        </div>`).join('')}
-      </div>
-      <div class="mode-row">
-        <label><input type="radio" name="mode" value="recycle" checked> В корзину (можно восстановить)</label>
-        <label><input type="radio" name="mode" value="permanent"> Удалить навсегда</label>
-      </div>
-      <label class="confirm-label">Комментарий для агента (необязательно)
-        <textarea class="comment" id="modalComment" placeholder="Например: в проектах удаляй только сборочный мусор, исходники не трогай"></textarea>
-      </label>
-      <label class="confirm-label">Напиши <b>УДАЛИТЬ</b>, чтобы подтвердить
-        <input id="confirmInput" autocomplete="off" placeholder="УДАЛИТЬ">
-      </label>
-      <div class="warn-box">Итого: ${items.length} поз. · ${fmtBytes(total)}. Действие необратимо, если выбран режим «навсегда».</div>
-    </div>
-    <div class="modal-foot">
-      <button data-close>Отмена</button>
-      <button class="danger" id="confirmGo" disabled>Передать агенту</button>
-    </div>
-  </div>`;
-
-  document.getElementById('modalRoot').appendChild(modal);
-
-  const close = () => modal.remove();
-  modal.addEventListener('click', (e) => {
-    if (e.target === modal || e.target.closest('[data-close]')) close();
-  });
-
-  const input = modal.querySelector('#confirmInput');
-  const go = modal.querySelector('#confirmGo');
-  const validate = () => {
-    go.disabled = input.value.trim().toUpperCase() !== 'УДАЛИТЬ';
-  };
-  input.addEventListener('input', validate);
-  input.focus();
-
-  go.addEventListener('click', async () => {
-    if (go.disabled) return;
-    go.disabled = true;
-    go.textContent = 'Передаю…';
-    try {
-      const mode = modal.querySelector('input[name=mode]:checked').value;
-      const note = modal.querySelector('#modalComment').value.trim();
-      const res = await api('/api/agent/request', {
-        method: 'POST',
-        body: {
-          confirm: 'DELETE',
-          drive: state.drive.letter,
-          driveRoot: state.drive.root,
-          mode,
-          note,
-          items
-        }
-      });
-      state.requestItems = items;
-      state.request = res.request;
-      close();
-      renderRequest();
-      if (res.blocked && res.blocked.length) {
-        toast(`Защищено путей: ${res.blocked.length}`, true);
-      }
-      toast(res.agentStarted ? 'Заявка передана — агент запущен' : 'Заявка передана агенту');
-      clearInterval(state.requestPoll);
-      state.requestPoll = setInterval(() => pollRequest(res.request.id), 1500);
-      pollRequest(res.request.id);
-      pollAgent();
-    } catch (err) {
-      toast(err.message, true);
-      go.disabled = false;
-      go.textContent = 'Передать агенту';
-    }
-  });
-}
-
 function openConfirm({ title, body, confirmText, onConfirm }) {
   const modal = document.createElement('div');
   modal.className = 'modal-back';
-  modal.innerHTML = `<div class="modal" style="max-width:520px">
+  modal.innerHTML = `<div class="modal" style="max-width:540px">
     <div class="modal-head"><h2>${esc(title)}</h2><button class="close-x" data-close>×</button></div>
     <div class="modal-body"><div class="info-box">${body}</div></div>
     <div class="modal-foot">
@@ -810,7 +883,7 @@ function openConfirm({ title, body, confirmText, onConfirm }) {
       <button class="danger" id="simpleGo">${esc(confirmText || 'Выполнить')}</button>
     </div>
   </div>`;
-  document.getElementById('modalRoot').appendChild(modal);
+  $('#modalRoot').appendChild(modal);
   const close = () => modal.remove();
   modal.addEventListener('click', (e) => {
     if (e.target === modal || e.target.closest('[data-close]')) close();
@@ -826,21 +899,37 @@ function openConfirm({ title, body, confirmText, onConfirm }) {
 async function loadHistory() {
   try {
     const res = await api('/api/history?limit=15');
-    $('#history').innerHTML = res.requests.length
-      ? res.requests
-          .map(
-            (r) => `<div class="history-item">
-        <div class="h-head">
-          <b>#${esc(r.id)}</b>
-          <span class="h-status ${esc(r.status)}">${esc(r.status)}</span>
-          <span class="muted">${r.totalCount} поз. · ${fmtBytes(r.totalSize)}</span>
-          ${r.result && r.result.freedBytes ? `<span class="muted">освобождено ${fmtBytes(r.result.freedBytes)}</span>` : ''}
-        </div>
-        <div class="h-paths">${(r.items || []).slice(0, 4).map((i) => esc(i.path)).join('<br>')}${(r.items || []).length > 4 ? '<br>…' : ''}</div>
-      </div>`
-          )
+    $('#history').innerHTML = res.tasks.length
+      ? res.tasks
+          .map((t) => {
+            const p = t.payload || {};
+            const r = t.result || {};
+            let summary = t.progress ? t.progress.message : '';
+            if (t.type === 'scan' && t.status === 'done') {
+              const n = (r.totals && r.totals.items) || 0;
+              summary = `${n} ${plural(n, 'пункт', 'пункта', 'пунктов')} · ${fmtBytes((r.totals && r.totals.candidateSize) || 0)}`;
+            } else if (p.action === 'delete' && t.status === 'done') {
+              summary = `удалено ${r.deleted || 0} · ${fmtBytes(r.freedBytes || 0)}`;
+            } else if (p.action === 'move' && t.status === 'done') {
+              summary = `перемещено ${r.moved || 0} → ${r.target || ''}`;
+            } else if (t.status === 'needs_agent') {
+              summary = 'ждёт ИИ-агента';
+            } else if (t.error) {
+              summary = t.error;
+            }
+            const label = t.type === 'scan' ? 'скан' : p.action === 'move' ? 'перенос' : p.action === 'custom' ? 'своя задача' : 'удаление';
+            return `<div class="history-item">
+              <div class="h-head">
+                <b>#${esc(t.id)}</b>
+                <span class="tag t-dim">${esc(label)}</span>
+                <span class="h-status ${esc(t.status)}">${esc(t.status)}</span>
+                <span class="muted">${esc(fmtTime(t.finishedAt || t.createdAt))}</span>
+              </div>
+              <div class="h-summary">${esc(summary || '')}</div>
+            </div>`;
+          })
           .join('')
-      : '<div class="muted">Пока пусто</div>';
+      : '<div class="muted">Пока пусто — агент ещё ничего не выполнял.</div>';
   } catch {
     /* ignore */
   }
@@ -848,109 +937,50 @@ async function loadHistory() {
 
 /* ------------------------------ events ------------------------------ */
 
-function toggleExpand(path) {
-  if (state.expanded.has(path)) {
-    state.expanded.delete(path);
-    renderGroups();
-    return;
-  }
-  state.expanded.add(path);
-  const node = findNode(path);
-  if (node && childrenOf(node).length === 0 && node.kind === 'dir' && !node.skipped) {
-    state.loadingPath = path;
-    renderGroups();
-    api('/api/expand?drive=' + encodeURIComponent(state.drive.letter) + '&path=' + encodeURIComponent(path))
-      .then((res) => {
-        state.childrenCache.set(path, res.children);
-        node.children = res.children;
-      })
-      .catch((err) => toast(err.message, true))
-      .finally(() => {
-        state.loadingPath = null;
-        renderGroups();
-      });
-  } else {
-    renderGroups();
-  }
-}
-
 function bindEvents() {
   $('#scanBtn').addEventListener('click', scan);
-  $('#cancelScanBtn').addEventListener('click', async () => {
-    try {
-      await fetch('/api/scan/cancel', { method: 'POST' });
-    } catch {
-      /* ignore */
-    }
-  });
   $('#agentStartBtn').addEventListener('click', () => startAgent(false));
   $('#agentAdminBtn').addEventListener('click', () => startAgent(true));
+  $('#cancelTaskBtn').addEventListener('click', cancelTask);
 
   $('#drives').addEventListener('click', (e) => {
     const card = e.target.closest('.drive');
     if (!card) return;
-    const letter = card.dataset.drive;
-    state.drive = state.status.drives.find((d) => d.letter === letter) || state.drive;
+    state.drive = state.drives.find((d) => d.letter === card.dataset.drive) || state.drive;
     renderDrives();
+    renderHero();
   });
   $('#drives').addEventListener('dblclick', (e) => {
     if (e.target.closest('.drive')) scan();
+  });
+
+  $('#globalPrompt').value = state.globalPrompt;
+  $('#globalPrompt').addEventListener('input', (e) => {
+    state.globalPrompt = e.target.value;
+    localStorage.setItem('cleaner-ai-prompt', state.globalPrompt);
   });
 
   $('#search').addEventListener('input', (e) => {
     state.filter = e.target.value.trim();
     renderGroups();
   });
-  $('#minSize').addEventListener('change', (e) => {
-    state.minSize = Number(e.target.value);
-    renderGroups();
-  });
 
-  $('#presets').addEventListener('click', (e) => {
+  $('#resultsToolbar').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-preset]');
-    if (!btn) return;
-    const kind = btn.dataset.preset;
-    state.selection.clear();
-    state.notesOpen.clear();
-    state.noteOn.clear();
-    if (state.result && kind !== 'clear') {
-      for (const g of state.result.groups) {
-        const sectionNote = groupNoteFor(g.id);
-        for (const item of g.items) {
-          if (item.skipped || (item.meta && item.meta.safety === 'protected')) continue;
-          if (kind === 'safe' && item.meta && item.meta.safety === 'safe') {
-            state.selection.set(item.path, { path: item.path, name: item.name, size: item.size, groupId: g.id, note: sectionNote });
-          } else if (kind === 'big' && item.size >= 1073741824) {
-            state.selection.set(item.path, { path: item.path, name: item.name, size: item.size, groupId: g.id, note: sectionNote });
-          } else if (kind === 'empty' && g.id === 'empty') {
-            state.selection.set(item.path, { path: item.path, name: item.name, size: item.size, groupId: g.id, note: sectionNote });
-          }
-        }
-      }
-    }
-    updateBottom();
-    renderGroups();
+    if (btn) applyPreset(btn.dataset.preset);
   });
 
-  $('#target').addEventListener('input', (e) => {
-    state.target = Math.max(0, Number(e.target.value) || 0);
-    localStorage.setItem('dc-target', String(state.target));
-    updateBottom();
-  });
-  $('#deleteBtn').addEventListener('click', openDeleteModal);
+  $('#deleteBtn').addEventListener('click', () => openActionModal('delete'));
+  $('#moveBtn').addEventListener('click', () => openActionModal('move'));
+  $('#customBtn').addEventListener('click', () => openActionModal('custom'));
 
   $('#elevateBtn').addEventListener('click', async () => {
     try {
       const res = await api('/api/elevate', { method: 'POST', body: {} });
-      if (res.already) {
-        toast('Уже запущено от администратора');
-        return refreshStatus(true);
-      }
+      if (res.already) return refreshStatus(true);
       if (res.ok && res.port) {
-        toast('Перезапускаю с правами администратора…');
-        setTimeout(() => {
-          location.href = `http://127.0.0.1:${res.port}/`;
-        }, 1200);
+        toast('Перезапускаю от администратора…');
+        setTimeout(() => (location.href = `http://127.0.0.1:${res.port}/`), 1200);
       } else {
         toast(res.error || 'Не удалось получить права', true);
       }
@@ -959,19 +989,60 @@ function bindEvents() {
     }
   });
 
+  $('#handoffCopy').addEventListener('click', () => {
+    if (!state.handoff) return;
+    copyText(taskText(state.handoff), 'Задача скопирована — вставьте её ИИ-агенту');
+  });
+  $('#handoffHide').addEventListener('click', () => $('#handoff').classList.add('hidden'));
+
+  $('#actions').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    const id = btn.dataset.action;
+    const action = ((state.status && state.status.actions) || []).find((a) => a.id === id);
+    openConfirm({
+      title: action ? action.title : 'Выполнить действие',
+      body: (action ? esc(action.desc) : '') + (action && action.admin && state.status && !state.status.admin ? '<br><br>Потребуются права администратора.' : ''),
+      confirmText: 'Выполнить',
+      onConfirm: () => runAction(id)
+    });
+  });
+
   $('#groups').addEventListener('click', (e) => {
-    const gNoteBtn = e.target.closest('[data-group-note]');
-    if (gNoteBtn) {
-      const id = gNoteBtn.dataset.groupNote;
-      if (state.groupNotesOpen.has(id)) {
-        state.groupNotesOpen.delete(id);
-      } else {
-        state.groupNotesOpen.add(id);
-        state.groupNoteOn.add(id);
-      }
+    const gPrompt = e.target.closest('[data-group-prompt]');
+    if (gPrompt) {
+      const id = gPrompt.dataset.groupPrompt;
+      state.openGroups.add(id);
+      if (state.groupPromptOpen.has(id)) state.groupPromptOpen.delete(id);
+      else state.groupPromptOpen.add(id);
       renderGroups();
-      const ta = document.querySelector(`[data-group-note-input="${CSS.escape(id)}"]`);
+      const ta = document.querySelector(`[data-group-prompt-input="${CSS.escape(id)}"]`);
       if (ta) ta.focus();
+      return;
+    }
+    const closePrompt = e.target.closest('[data-prompt-close]');
+    if (closePrompt) {
+      state.promptOpen.delete(closePrompt.dataset.promptClose);
+      renderGroups();
+      return;
+    }
+    const pBtn = e.target.closest('[data-prompt]');
+    if (pBtn) {
+      const path = pBtn.dataset.prompt;
+      if (!state.selection.has(path)) setSelection(path, true);
+      if (state.promptOpen.has(path)) state.promptOpen.delete(path);
+      else state.promptOpen.add(path);
+      renderGroups();
+      const ta = document.querySelector(`[data-note-input="${CSS.escape(path)}"]`);
+      if (ta) ta.focus();
+      return;
+    }
+    const expand = e.target.closest('[data-expand]');
+    if (expand) {
+      const path = expand.dataset.expand;
+      if (state.expanded.has(path)) state.expanded.delete(path);
+      else state.expanded.add(path);
+      renderGroups();
       return;
     }
     const head = e.target.closest('[data-group-head]');
@@ -980,61 +1051,21 @@ function bindEvents() {
       if (state.openGroups.has(id)) state.openGroups.delete(id);
       else state.openGroups.add(id);
       renderGroups();
-      return;
-    }
-    const expand = e.target.closest('[data-expand]');
-    if (expand) {
-      e.preventDefault();
-      toggleExpand(expand.dataset.expand);
-      return;
-    }
-    const noteBtn = e.target.closest('[data-note]');
-    if (noteBtn) {
-      const p = noteBtn.dataset.note;
-      if (state.notesOpen.has(p)) state.notesOpen.delete(p);
-      else {
-        state.notesOpen.add(p);
-        state.noteOn.add(p);
-        if (!state.selection.has(p)) setSelection(p, true);
-      }
-      renderGroups();
-      const ta = document.querySelector(`[data-note-input="${CSS.escape(p)}"]`);
-      if (ta) ta.focus();
     }
   });
 
   $('#groups').addEventListener('change', (e) => {
-    const groupNoteToggle = e.target.closest('input[data-group-note-enabled]');
-    if (groupNoteToggle) {
-      const id = groupNoteToggle.dataset.groupNoteEnabled;
-      if (groupNoteToggle.checked) {
-        state.groupNoteOn.add(id);
-        const ta = document.querySelector(`[data-group-note-input="${CSS.escape(id)}"]`);
-        if (ta) ta.focus();
-      } else {
-        state.groupNoteOn.delete(id);
-        const old = state.groupNotes.get(id) || '';
-        state.groupNotes.delete(id);
-        for (const sel of state.selection.values()) {
-          if (sel.groupId === id && (sel.note || '') === old) sel.note = '';
-        }
-      }
-      renderGroups();
+    const noteTa = e.target.closest('textarea[data-note-input]');
+    if (noteTa) {
+      const sel = state.selection.get(noteTa.dataset.noteInput);
+      if (sel) sel.note = noteTa.value;
+      updateBottom();
       return;
     }
-    const noteToggle = e.target.closest('input[data-note-enabled]');
-    if (noteToggle) {
-      const p = noteToggle.dataset.noteEnabled;
-      if (noteToggle.checked) {
-        state.noteOn.add(p);
-        const ta = document.querySelector(`[data-note-input="${CSS.escape(p)}"]`);
-        if (ta) ta.focus();
-      } else {
-        state.noteOn.delete(p);
-        const sel = state.selection.get(p);
-        if (sel) sel.note = '';
-      }
-      renderGroups();
+    const groupTa = e.target.closest('textarea[data-group-prompt-input]');
+    if (groupTa) {
+      state.groupPrompts.set(groupTa.dataset.groupPromptInput, groupTa.value);
+      updateBottom();
       return;
     }
     const cb = e.target.closest('input[data-check]');
@@ -1044,25 +1075,25 @@ function bindEvents() {
     }
     const gc = e.target.closest('input[data-group-check]');
     if (gc) {
-      const group = state.result.groups.find((g) => g.id === gc.dataset.groupCheck);
+      const group = (state.result.groups || []).find((g) => g.id === gc.dataset.groupCheck);
       if (!group) return;
-      const items = group.items.filter(matchesFilter).filter((i) => !(i.meta && i.meta.safety === 'protected') && !i.skipped);
-      const sectionNote = groupNoteFor(group.id);
+      const items = (group.items || []).filter(matchesFilter).filter((i) => i.safety !== 'protected');
       if (gc.checked) {
         for (const item of items) {
-          if (!isUnderSelected(item.path)) {
-            const existing = state.selection.get(item.path) || {};
-            state.selection.set(item.path, {
-              path: item.path,
-              name: item.name,
-              size: item.size,
-              groupId: group.id,
-              note: (existing.note || '').trim() || sectionNote
-            });
-          }
+          if (state.selection.has(item.path) || isUnderSelected(item.path)) continue;
+          state.selection.set(item.path, {
+            path: item.path,
+            name: item.name,
+            size: item.size,
+            group: item.group,
+            note: ''
+          });
         }
       } else {
-        for (const item of items) state.selection.delete(item.path);
+        for (const item of items) {
+          state.selection.delete(item.path);
+          state.promptOpen.delete(item.path);
+        }
       }
       updateBottom();
       renderGroups();
@@ -1070,36 +1101,48 @@ function bindEvents() {
   });
 
   $('#groups').addEventListener('input', (e) => {
-    const gta = e.target.closest('textarea[data-group-note-input]');
+    const gta = e.target.closest('textarea[data-group-prompt-input]');
     if (gta) {
-      const id = gta.dataset.groupNoteInput;
-      const old = state.groupNotes.get(id) || '';
-      const value = gta.value;
-      state.groupNotes.set(id, value);
-      for (const sel of state.selection.values()) {
-        if (sel.groupId !== id) continue;
-        if (!(sel.note || '').trim() || sel.note === old) sel.note = value;
+      const id = gta.dataset.groupPromptInput;
+      state.groupPrompts.set(id, gta.value);
+      const has = !!gta.value.trim();
+      const section = gta.closest('.group');
+      if (section) {
+        const btn = section.querySelector('[data-group-prompt]');
+        if (btn) {
+          btn.classList.toggle('has', has);
+          btn.textContent = has ? '✎ раздел' : '+ промпт';
+        }
+        const title = section.querySelector('.group-title b');
+        let tag = title && title.querySelector('.tag.t-prompt');
+        if (title && has && !tag) {
+          tag = document.createElement('span');
+          tag.className = 'tag t-prompt';
+          tag.textContent = '✎ промпт раздела';
+          title.appendChild(tag);
+        } else if (title && !has && tag) {
+          tag.remove();
+        }
       }
+      updateBottom();
       return;
     }
     const ta = e.target.closest('textarea[data-note-input]');
     if (!ta) return;
-    const p = ta.dataset.noteInput;
-    const sel = state.selection.get(p);
+    const path = ta.dataset.noteInput;
+    const sel = state.selection.get(path);
     if (sel) sel.note = ta.value;
-  });
-
-  $('#actions').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-action]');
-    if (!btn) return;
-    const id = btn.dataset.action;
-    const action = (state.status.actions || []).find((a) => a.id === id);
-    openConfirm({
-      title: action ? action.title : 'Выполнить действие',
-      body: (action ? esc(action.desc) : '') + (action && action.admin && state.status && !state.status.admin ? '<br><br>Потребуются права администратора.' : ''),
-      confirmText: 'Выполнить',
-      onConfirm: () => runAction(id)
-    });
+    const chip = document.querySelector(`[data-prompt-text="${CSS.escape(path)}"]`);
+    if (chip) {
+      chip.textContent = ta.value.trim() ? '✎ ' + ta.value : '';
+      chip.classList.toggle('hidden', !ta.value.trim());
+    }
+    const btn = document.querySelector(`[data-prompt="${CSS.escape(path)}"]`);
+    if (btn) {
+      btn.classList.toggle('has', !!ta.value.trim());
+      btn.textContent = ta.value.trim() ? '✎ промпт' : '+ промпт';
+    }
+    updateBottom();
   });
 
   document.addEventListener('keydown', (e) => {
@@ -1111,7 +1154,6 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
-  $('#target').value = state.target || '';
   try {
     await refreshStatus(true);
   } catch (err) {
@@ -1120,8 +1162,8 @@ async function init() {
   pollAgent();
   setInterval(pollAgent, 2500);
   loadHistory();
-  updateBottom();
   renderGroups();
+  updateBottom();
 }
 
 init();

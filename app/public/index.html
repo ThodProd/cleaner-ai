@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CleanerAI — сканер и агент удаления</title>
+<title>CleanerAI — визуальный агент чистки диска</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -13,77 +13,79 @@
     <div class="logo">◈</div>
     <div>
       <h1>CleanerAI</h1>
-      <p>Сканируй диск, отмечай лишнее — удаляет агент, а не слепой скрипт</p>
+      <p>Визуальная надстройка над агентом: он сканирует и раскладывает, вы выбираете и уточняете</p>
     </div>
   </div>
   <div class="top-right">
     <span id="adminBadge" class="badge">…</span>
-    <button id="elevateBtn" class="ghost" title="Перезапустить сервер с правами администратора">Запустить от админа</button>
+    <button id="elevateBtn" class="ghost hidden" title="Перезапустить с правами администратора">Перезапустить от админа</button>
   </div>
 </header>
 
 <main class="wrap">
 
-  <section class="drives" id="drives"></section>
+  <section class="drives" id="drives" aria-label="Выбор диска"></section>
+
+  <section class="hero">
+    <div class="hero-main">
+      <div class="hero-kicker">Агент готов</div>
+      <div class="hero-title">Диск <b id="heroDrive">—</b> <span id="heroFree" class="muted"></span></div>
+      <div class="hero-sub">Агент сам обойдёт диск, найдёт игры по одной, модели, кэши, сборочный мусор и тяжёлые места. Глубину и структуру он выбирает сам.</div>
+    </div>
+    <button id="scanBtn" class="scan-big" disabled>
+      <span class="scan-ico">⌕</span>
+      <span>Сканировать диск</span>
+    </button>
+    <div class="prompt-global">
+      <label for="globalPrompt">Общий промпт агенту <span class="muted">— необязательно</span></label>
+      <textarea id="globalPrompt" rows="2" placeholder="Например: ищи то, что можно скачать заново; игры, исходники и личные фото не трогать"></textarea>
+    </div>
+  </section>
 
   <section class="agent-panel" id="agentPanel">
     <div class="agent-avatar" id="agentAvatar">🤖</div>
     <div class="agent-text">
-      <b id="agentTitle">Агент</b>
+      <div class="agent-line"><b id="agentTitle">Агент</b><span id="agentState" class="agent-state">…</span></div>
       <span id="agentMsg">Проверяю статус…</span>
+      <div class="progress small hidden" id="agentProgressWrap"><i id="agentProgress"></i></div>
     </div>
     <div class="agent-actions">
-      <button id="agentStartBtn" class="small">Запустить агента</button>
-      <button id="agentAdminBtn" class="small">Агент от админа</button>
+      <button id="agentStartBtn" class="small hidden">Запустить агента</button>
+      <button id="agentAdminBtn" class="small hidden">Агент от админа</button>
+      <button id="cancelTaskBtn" class="small ghost hidden">Прервать</button>
     </div>
   </section>
 
-  <section class="toolbar">
-    <button id="scanBtn" class="primary">Сканировать диск</button>
-    <label class="field">Глубина
-      <select id="depth">
-        <option value="2">2 уровня</option>
-        <option value="3">3 уровня</option>
-        <option value="4" selected>4 уровня</option>
-        <option value="5">5 уровней</option>
-        <option value="6">6 уровней</option>
-      </select>
-    </label>
-    <label class="check"><input id="includeSystem" type="checkbox"> Системные папки</label>
-    <input id="search" class="search" type="search" placeholder="Поиск по названию или пути…">
-    <select id="minSize" class="field" title="Скрыть мелкие пункты">
-      <option value="0">Любой размер</option>
-      <option value="1048576">от 1 МБ</option>
-      <option value="10485760">от 10 МБ</option>
-      <option value="104857600">от 100 МБ</option>
-      <option value="1073741824">от 1 ГБ</option>
-    </select>
-  </section>
-
-  <section id="scanbar" class="scanbar hidden">
-    <div class="scanbar-top">
-      <span id="scanTitle">Сканирование…</span>
-      <button id="cancelScanBtn" class="small ghost">Отменить</button>
+  <section class="results-toolbar" id="resultsToolbar">
+    <div class="result-summary" id="resultSummary">Выберите диск и нажмите «Сканировать диск»</div>
+    <div class="result-tools">
+      <button class="small ghost" data-preset="safe" title="Кэши, пустые папки и явно безопасные пункты">Безопасное</button>
+      <button class="small ghost" data-preset="big" title="Всё крупнее 1 ГБ">Крупнее 1 ГБ</button>
+      <button class="small ghost" data-preset="clear">Сбросить</button>
+      <input id="search" class="search" type="search" placeholder="Поиск…">
     </div>
-    <div class="progress"><i id="scanBar"></i></div>
-    <div class="scan-current" id="scanCurrent"></div>
-  </section>
-
-  <section class="presets" id="presets">
-    <button class="small" data-preset="safe">Только безопасное</button>
-    <button class="small" data-preset="big">Крупнее 1 ГБ</button>
-    <button class="small" data-preset="empty">Пустые папки</button>
-    <button class="small ghost" data-preset="clear">Сбросить выбор</button>
   </section>
 
   <div id="statusLine" class="status-line"></div>
 
   <section id="viewport">
     <div id="groups"></div>
-    <div id="emptyState" class="empty hidden">
+    <div id="emptyState" class="empty">
       <div class="empty-icon">🪐</div>
-      <p>Выбери диск сверху и нажми «Сканировать диск».</p>
-      <p class="muted">Дерево покажет папки и крупные файлы с точными размерами.</p>
+      <p><b>Сначала агент, потом выбор.</b></p>
+      <p class="muted">Нажмите «Сканировать диск» — агент покажет игры по одной, модели, кэши и тяжёлые места. У каждого пункта есть промпт: им можно уточнить, что именно сделать.</p>
+    </div>
+  </section>
+
+  <section class="handoff hidden" id="handoff">
+    <div class="handoff-head">
+      <b>Задача передана ИИ-агенту</b>
+      <button class="small ghost" id="handoffHide">Скрыть</button>
+    </div>
+    <div class="handoff-body" id="handoffBody"></div>
+    <div class="handoff-actions">
+      <button class="small" id="handoffCopy">Скопировать задачу</button>
+      <span class="muted">Вставьте её в чат ИИ-агента (OpenCode, Claude Code и т.п.) — он выполнит и закроет задачу.</span>
     </div>
   </section>
 
@@ -96,7 +98,7 @@
 
   <section class="history" id="historySection">
     <details>
-      <summary>История заявок</summary>
+      <summary>История задач агента</summary>
       <div id="history" class="history-list"></div>
     </details>
   </section>
@@ -105,14 +107,14 @@
 <footer id="bottomBar" class="bottom hidden">
   <div class="sel">
     <b id="selSize">0 Б</b>
-    <span id="selCount">0 позиций</span>
+    <span id="selCount">0 пунктов</span>
   </div>
-  <div class="target">
-    <label>Цель, ГБ <input id="target" type="number" min="0" step="1" placeholder="—"></label>
-    <div class="progress small"><i id="targetBar"></i></div>
-    <span id="targetText" class="muted"></span>
+  <div class="sel-prompts" id="selPrompts"></div>
+  <div class="action-buttons">
+    <button id="deleteBtn" class="danger" disabled>Удалить</button>
+    <button id="moveBtn" class="primary" disabled>Переместить</button>
+    <button id="customBtn" class="ghost" disabled>Своя задача</button>
   </div>
-  <button id="deleteBtn" class="danger" disabled>Передать агенту на удаление</button>
 </footer>
 
 <div id="modalRoot"></div>

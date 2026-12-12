@@ -1,4 +1,4 @@
 @echo off
-setlocal
-cd /d "%~dp0.."
-node app\server.js --open %*
+rem CleanerAI starts with administrator rights by default.
+rem The PowerShell script requests UAC once and opens the browser.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-admin.ps1"

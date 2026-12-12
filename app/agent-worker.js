@@ -2,21 +2,26 @@
 'use strict';
 
 /**
- * Agent worker: the process that actually deletes things.
+ * CleanerAI agent.
  *
- * It watches the request queue produced by the web UI, deletes the selected
- * paths (Recycle Bin by default), and writes the result back. The UI polls
- * the same files, so any agent can play this role — see AGENTS.md.
+ * The web UI never scans or deletes anything itself. It only creates tasks in
+ * app/data/tasks/. This process is the agent: it claims a task, does the work
+ * (scan / delete / move / hand off to an external AI) and writes progress and
+ * the result back. Any external AI agent can take the same role — the protocol
+ * is documented in AGENTS.md.
  *
  * Usage:
- *   node app/agent-worker.js            # watch forever
- *   node app/agent-worker.js --once     # process pending requests and exit
- *   node app/agent-worker.js --elevated # marker used by "run as admin"
+ *   node app/agent-worker.js            # watch tasks forever
+ *   node app/agent-worker.js --once     # handle the queue once and exit
+ *   node app/agent-worker.js --elevated # launched through UAC
  */
 
 const path = require('path');
-const queue = require('./lib/agent-queue');
+
+const tasks = require('./lib/tasks');
+const { analyze } = require('./lib/agent-scan');
 const { deletePaths } = require('./lib/delete');
+const { movePaths } = require('./lib/move');
 const { isAdmin, hostName } = require('./lib/win');
 
 const APP_ROOT = path.resolve(__dirname, '..');
@@ -24,138 +29,275 @@ const args = process.argv.slice(2);
 const once = args.includes('--once');
 const elevated = args.includes('--elevated');
 
-const IDLE_MESSAGE = 'Жду вашего выбора для удаления';
+const IDLE_MESSAGE = 'Жду вашего выбора — выбери диск и нажми «Сканировать»';
+const startedAt = new Date().toISOString();
 
 let shuttingDown = false;
 let busy = false;
 let admin = false;
-let lastResult = null;
-let lastRequestId = null;
-let currentState = { state: 'idle', message: 'Жду вашего выбора для удаления' };
+let current = null; // { id, type, percent, message }
+let lastFinished = null;
 
 function statusPayload(state, message) {
   return {
-    protocol: 1,
+    protocol: 2,
     pid: process.pid,
     host: hostName(),
     elevated,
     admin,
     state,
     message,
-    lastRequestId,
-    lastResult,
-    startedAt: startedAt,
+    taskId: current ? current.id : (lastFinished ? lastFinished.id : null),
+    taskType: current ? current.type : null,
+    percent: current ? current.percent : null,
+    lastFinished,
+    startedAt,
     updatedAt: new Date().toISOString()
   };
 }
 
-const startedAt = new Date().toISOString();
+let lastState = 'idle';
+let lastMessage = IDLE_MESSAGE;
 
 async function publish(state, message) {
-  currentState = { state, message };
-  await queue.writeStatus(statusPayload(state, message)).catch(() => {});
+  lastState = state;
+  lastMessage = message;
+  await tasks.writeStatus(statusPayload(state, message)).catch(() => {});
+}
+
+function fmtBytes(n) {
+  const b = Number(n) || 0;
+  if (b < 1024) return b + ' Б';
+  const units = ['КБ', 'МБ', 'ГБ', 'ТБ'];
+  let v = b;
+  let i = -1;
+  do {
+    v /= 1024;
+    i++;
+  } while (v >= 1024 && i < units.length - 1);
+  return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2).replace('.', ',')} ${units[i]}`;
 }
 
 function permissionProblem(result) {
-  if (!result || result.failed === 0) return false;
-  if (result.deleted > 0) return false;
-  const texts = result.results.map((r) => String(r.error || '').toLowerCase()).join(' ');
-  return /access|denied|eperm|eacces|отказано|запрещ/.test(texts) || !admin;
+  const failed = result.failed || 0;
+  if (!failed) return false;
+  const texts = (result.results || []).map((r) => String(r.error || '')).join(' ').toLowerCase();
+  return /access|denied|eperm|eacces|отказано|запрещ/.test(texts);
 }
 
-async function processRequest(req) {
-  busy = true;
-  lastRequestId = req.id;
+/* ------------------------------- scan --------------------------------- */
 
-  // Requests with per-item instructions are not deleted blindly.
-  // They are handed over to an intelligent agent (see AGENTS.md).
-  const hasNotes = (req.items || []).some((i) => i.note && i.note.trim()) || !!(req.note && req.note.trim());
-  if (hasNotes) {
-    await publish('needs_agent', `Заявка ${req.id}: есть уточнения — нужен ИИ-агент`);
-    await queue.finishRequest(req.id, {
-      status: 'needs_agent',
-      error: 'Есть уточнения к элементам — автоматическое удаление остановлено',
-      result: null
-    });
-    busy = false;
-    setTimeout(() => {
-      if (!busy && !shuttingDown) publish('idle', IDLE_MESSAGE);
-    }, 8000);
-    return { needsAgent: true };
-  }
+async function runScan(task) {
+  const payload = task.payload || {};
+  const drive = payload.drive || {};
+  const root = payload.root || drive.root;
+  if (!root) throw new Error('Не указан диск для сканирования');
 
-  await publish('working', `Выполняю заявку ${req.id}: ${req.totalCount} поз., ${req.totalSize} Б`);
+  const signal = { cancelled: false };
+  let lastWrite = 0;
 
-  const result = await deletePaths(
-    req.items.map((i) => i.path),
-    {
-      mode: req.mode,
-      driveRoot: req.driveRoot || undefined,
-      appDir: APP_ROOT
-    }
-  );
+  const cancelTimer = setInterval(async () => {
+    const fresh = await tasks.getTask(task.id).catch(() => null);
+    if (fresh && fresh.cancelRequested) signal.cancelled = true;
+  }, 900);
 
-  lastResult = {
-    id: req.id,
-    deleted: result.deleted,
-    failed: result.failed,
-    freedBytes: result.freedBytes,
-    blocked: result.blocked
+  const onProgress = (percent, message) => {
+    current.percent = percent;
+    current.message = message;
+    const now = Date.now();
+    if (now - lastWrite < 500 && percent < 100) return;
+    lastWrite = now;
+    tasks.progressTask(task.id, percent, message).catch(() => {});
+    publish('working', message).catch(() => {});
   };
 
-  const blockedCount = result.blocked.length;
-  const success = result.deleted > 0 || (result.requested > 0 && result.failed === 0 && blockedCount === 0);
+  try {
+    const analysis = await analyze(root, {
+      drive,
+      prompt: payload.prompt || '',
+      maxDepth: payload.maxDepth || 6,
+      signal,
+      onProgress,
+      shouldCancel: () => signal.cancelled
+    });
 
-  await queue.finishRequest(req.id, {
-    status: success ? 'done' : 'failed',
-    result: {
-      deleted: result.deleted,
-      failed: result.failed,
-      freedBytes: result.freedBytes,
-      blocked: result.blocked,
-      nestedSkipped: result.nestedSkipped,
-      mode: result.mode,
-      items: result.results
-    },
-    error: success ? null : permissionProblem(result) ? 'Нужны права администратора' : 'Не удалось удалить'
+    if (signal.cancelled) {
+      const err = new Error('Задача отменена');
+      err.code = 'CANCELLED';
+      throw err;
+    }
+
+    const summary = `Готово: ${analysis.groups.length} разделов, ${analysis.totals.items} пунктов, ${fmtBytes(analysis.totals.candidateSize)}`;
+    return { status: 'done', result: analysis, message: summary };
+  } finally {
+    clearInterval(cancelTimer);
+  }
+}
+
+/* ------------------------------ execute ------------------------------- */
+
+async function runExecute(task) {
+  const payload = task.payload || {};
+  const action = payload.action || 'delete';
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const paths = items.map((i) => String(i.path || '')).filter(Boolean);
+  const driveRoot = payload.driveRoot || (payload.drive && payload.drive.root) || undefined;
+  const prompt = String(payload.prompt || '').trim();
+
+  if (!paths.length) throw new Error('Ничего не выбрано');
+
+  if (action === 'custom' || action === 'ai') {
+    return {
+      status: 'needs_agent',
+      result: {
+        handedToAgent: true,
+        prompt,
+        items,
+        message: 'Задача с произвольным промптом передана внешнему ИИ-агенту'
+      },
+      message: prompt ? 'Передаю задачу ИИ-агенту: ' + prompt : 'Нужен ИИ-агент для этой задачи'
+    };
+  }
+
+  if (action === 'move') {
+    const target = String(payload.target || '').trim();
+    if (!target) throw new Error('Не указана папка назначения');
+
+    current.percent = 10;
+    await tasks.progressTask(task.id, 10, `Переношу ${paths.length} поз. в ${target}`).catch(() => {});
+    await publish('working', `Переношу в ${target}`);
+
+    const result = await movePaths(paths, target, { driveRoot, appDir: APP_ROOT });
+    const ok = !result.error && result.moved > 0;
+    return {
+      status: ok ? 'done' : 'failed',
+      result,
+      error: result.error || null,
+      message: result.error
+        ? 'Не удалось переместить: ' + result.error
+        : `Перемещено ${result.moved} поз. (${fmtBytes(result.movedBytes)}) в ${result.target}`
+    };
+  }
+
+  // Default action: delete (Recycle Bin unless the user chose permanent).
+  const mode = payload.mode === 'permanent' ? 'permanent' : 'recycle';
+  current.percent = 10;
+  await tasks.progressTask(task.id, 10, `Удаляю ${paths.length} поз. (${mode === 'permanent' ? 'навсегда' : 'в корзину'})`).catch(() => {});
+  await publish('working', `Удаляю ${paths.length} поз.`);
+
+  const total = paths.length;
+  let done = 0;
+  const seen = new Set();
+
+  const result = await deletePaths(paths, {
+    mode,
+    driveRoot,
+    appDir: APP_ROOT,
+    onProgress: (r) => {
+      if (!seen.has(r.path)) {
+        seen.add(r.path);
+        done++;
+      }
+      current.percent = Math.min(95, 10 + Math.round((done / total) * 85));
+      tasks.progressTask(task.id, current.percent, `Обработано: ${path.basename(r.path)}`).catch(() => {});
+    }
   });
 
-  if (success) {
-    const mb = (result.freedBytes / (1024 * 1024)).toFixed(1).replace('.', ',');
-    await publish('done', `Готово: удалено ${result.deleted}, освобождено ${mb} МБ`);
-  } else if (permissionProblem(result)) {
-    await publish('error', 'Нужны права администратора — перезапусти агента от имени администратора');
+  const success = result.deleted > 0 || (result.requested > 0 && result.failed === 0 && result.blocked.length === 0);
+  const error = success
+    ? null
+    : permissionProblem(result)
+      ? 'Нужны права администратора'
+      : result.blocked.length
+        ? 'Все пути защищены'
+        : 'Не удалось удалить';
+
+  return {
+    status: success ? 'done' : 'failed',
+    result: {
+      ...result,
+      prompt,
+      note: prompt ? 'Промпт пользователя: ' + prompt : ''
+    },
+    error,
+    message: success
+      ? `Удалено ${result.deleted} поз., освобождено ${fmtBytes(result.freedBytes)}`
+      : `Удалено ${result.deleted}, ошибок ${result.failed}`
+  };
+}
+
+/* ------------------------------ lifecycle ----------------------------- */
+
+async function processTask(task) {
+  busy = true;
+  current = { id: task.id, type: task.type, percent: 0, message: 'Агент взял задачу' };
+
+  await publish('working', task.type === 'scan' ? 'Сканирую диск…' : 'Выполняю задачу…');
+
+  let out;
+  try {
+    if (task.type === 'scan') out = await runScan(task);
+    else if (task.type === 'execute') out = await runExecute(task);
+    else throw new Error('Неизвестный тип задачи: ' + task.type);
+  } catch (err) {
+    if (err.code === 'CANCELLED') {
+      await tasks.finishTask(task.id, { status: 'cancelled', message: 'Задача отменена' }).catch(() => {});
+      lastFinished = { id: task.id, status: 'cancelled', message: 'Задача отменена' };
+      await publish('idle', IDLE_MESSAGE);
+      busy = false;
+      current = null;
+      return;
+    }
+    await tasks.finishTask(task.id, { status: 'failed', error: err.message, message: 'Ошибка: ' + err.message }).catch(() => {});
+    lastFinished = { id: task.id, status: 'failed', message: err.message };
+    await publish('error', 'Ошибка агента: ' + err.message);
+    busy = false;
+    current = null;
+    return;
+  }
+
+  current.percent = 100;
+  const updated = await tasks.finishTask(task.id, out).catch(() => null);
+  lastFinished = {
+    id: task.id,
+    status: out.status,
+    message: out.message || '',
+    at: new Date().toISOString()
+  };
+
+  if (out.status === 'needs_agent') {
+    await publish('needs_agent', out.message || 'Нужен ИИ-агент');
   } else {
-    await publish('error', `Заявка ${req.id}: удалено ${result.deleted}, ошибок ${result.failed}`);
+    await publish('done', out.message || 'Готово');
   }
 
   busy = false;
+  current = null;
 
-  // Return to idle after showing the result for a moment.
   setTimeout(() => {
-    if (!busy && !shuttingDown) publish('idle', IDLE_MESSAGE);
-  }, 6000);
+    if (!busy && !shuttingDown) publish('idle', IDLE_MESSAGE).catch(() => {});
+  }, 5000);
 
-  return result;
+  return updated;
 }
 
 async function tick() {
   if (busy || shuttingDown) return;
-  let req = null;
+  let task = null;
   try {
-    req = await queue.claimNext({ pid: process.pid, admin, host: hostName() });
+    task = await tasks.claimNext({ pid: process.pid, admin, host: hostName() });
   } catch {
     return;
   }
-  if (!req) return;
+  if (!task) return;
+
   try {
-    await processRequest(req);
+    await processTask(task);
   } catch (err) {
-    await queue
-      .finishRequest(req.id, { status: 'failed', error: err.message, result: null })
-      .catch(() => {});
+    await tasks.finishTask(task.id, { status: 'failed', error: err.message }).catch(() => {});
     await publish('error', 'Ошибка агента: ' + err.message);
     busy = false;
+    current = null;
   }
 }
 
@@ -168,27 +310,28 @@ async function shutdown() {
 
 async function main() {
   admin = await isAdmin();
-  await queue.ensureDirs();
+  await tasks.ensureDirs();
   await publish('idle', IDLE_MESSAGE);
 
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 
   if (once) {
-    await tick();
-    const pending = await queue.listRequests(10);
-    if (!pending.some((r) => r.status === 'pending')) {
-      await publish('idle', IDLE_MESSAGE);
-      process.exit(0);
+    // Drain everything that is already queued, then exit.
+    for (let i = 0; i < 20; i++) {
+      const list = await tasks.listTasks(50);
+      if (!list.some((t) => t.status === 'pending')) break;
+      await tick();
     }
-    // Continue the loop below if more work appeared.
+    await publish('idle', IDLE_MESSAGE);
+    process.exit(0);
   }
 
   setInterval(() => {
-    if (!shuttingDown && !busy) publish(currentState.state, currentState.message).catch(() => {});
+    if (!shuttingDown && !busy) publish(lastState, lastMessage).catch(() => {});
   }, 3000).unref?.();
 
-  setInterval(tick, 1200);
+  setInterval(tick, 900);
 
   const label = admin ? 'с правами администратора' : 'с обычными правами';
   console.log(`[cleaner-ai] агент запущен (pid ${process.pid}, ${label})`);

@@ -4,10 +4,14 @@
 /**
  * CleanerAI server.
  *
- * Serves the web UI, streams scans over SSE, and accepts "delete requests"
- * that are executed by the agent worker (see app/agent-worker.js).
+ * A thin local layer between the browser and the agent:
+ *   - serves the UI from app/public,
+ *   - exposes drives and Windows quick actions,
+ *   - creates tasks for the agent (app/data/tasks) and reports their progress.
  *
- * Binds to 127.0.0.1 only.
+ * The server itself never scans or deletes. It only queues work and validates
+ * paths. The actual work is done by app/agent-worker.js (or any external AI
+ * agent that follows AGENTS.md). Binds to 127.0.0.1 only.
  */
 
 const http = require('http');
@@ -17,11 +21,10 @@ const path = require('path');
 const net = require('net');
 const { execFile, spawn } = require('child_process');
 
-const { scanRoot, expandDir } = require('./lib/scanner');
-const { groupItems, classify, flagFor, CATEGORIES } = require('./lib/categorize');
+const { expandDir } = require('./lib/scanner');
 const { listDrives, getDrive } = require('./lib/drives');
 const { isAdmin, psQuote } = require('./lib/win');
-const queue = require('./lib/agent-queue');
+const tasks = require('./lib/tasks');
 const system = require('./lib/system');
 const { protectionReason } = require('./lib/safety');
 
@@ -43,24 +46,11 @@ const PORT = Number(argValue('--port') || process.env.PORT || 7777);
 const HOST = '127.0.0.1';
 const ELEVATED_FLAG = argv.includes('--elevated');
 const DEV_ROOT = process.env.CLEANER_DEV_ROOT || null;
+const NO_ELEVATE =
+  process.env.CLEANER_NO_ELEVATE === '1' || argv.includes('--no-elevate') || !!DEV_ROOT;
 
 let actualPort = PORT;
-
-// Folders that are huge and useless to measure unless explicitly requested.
-const SYSTEM_SKIP = new Set([
-  'windows',
-  'program files',
-  'program files (x86)',
-  'programdata',
-  'recovery',
-  'perflogs',
-  'config.msi',
-  'system volume information',
-  '$recycle.bin',
-  'boot',
-  'efi',
-  'documents and settings'
-]);
+let elevating = false;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -69,6 +59,8 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2'
 };
@@ -112,227 +104,43 @@ function readBody(req, limit = 4 * 1024 * 1024) {
   });
 }
 
-function plainNode(node, depth = 0) {
-  const out = {
-    name: node.name,
-    path: node.path,
-    kind: node.kind,
-    size: node.size,
-    files: node.files,
-    dirs: node.dirs,
-    errors: node.errors || 0,
-    omitted: node.omitted || 0,
-    omittedSize: node.omittedSize || 0,
-    skipped: !!node.skipped,
-    flag: depth <= 2 ? flagFor(node) : '',
-    children: (node.children || []).map((c) => plainNode(c, depth + 1))
-  };
-  if (depth === 0 && node.meta) out.meta = node.meta;
-  return out;
-}
-
 function clamp(n, min, max, fallback) {
   const v = Number(n);
   if (!Number.isFinite(v)) return fallback;
   return Math.max(min, Math.min(max, Math.round(v)));
 }
 
-let activeScan = null;
+/* ------------------------------ drives ------------------------------- */
 
-async function handleScan(req, res, url) {
-  if (activeScan) {
-    sendText(res, 409, 'Сканирование уже идёт');
-    return;
-  }
-
-  const driveParam = url.searchParams.get('drive');
-  const depth = clamp(url.searchParams.get('depth'), 1, 6, 4);
-  const includeSystem = url.searchParams.get('includeSystem') === '1';
-
-  let drive = null;
-  let root = null;
-
-  if (DEV_ROOT) {
-    root = path.resolve(DEV_ROOT);
-    drive = { letter: path.basename(root), root, label: 'TEST', type: 'fixed', total: 0, free: 0, used: 0, percent: 0 };
-  } else {
-    drive = await getDrive(driveParam);
-    if (!drive) {
-      sendText(res, 400, 'Диск не найден');
-      return;
-    }
-    root = drive.root;
-  }
-
+async function devDrive() {
+  const root = path.resolve(DEV_ROOT);
+  let total = 0;
+  let free = 0;
   try {
-    await fsp.access(root);
+    const st = await fsp.statfs(root);
+    total = st.blocks * st.bsize;
+    free = st.bavail * st.bsize;
   } catch {
-    sendText(res, 400, 'Нет доступа к диску');
-    return;
+    /* keep zeroes */
   }
-
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-cache, no-transform',
-    Connection: 'keep-alive',
-    'X-Accel-Buffering': 'no'
-  });
-  if (res.flushHeaders) res.flushHeaders();
-
-  const signal = { cancelled: false };
-  activeScan = signal;
-  let closed = false;
-
-  const send = (obj) => {
-    if (closed) return;
-    res.write('data: ' + JSON.stringify(obj) + '\n\n');
+  return {
+    letter: 'T',
+    root,
+    label: 'TEST',
+    type: 'fixed',
+    total,
+    free,
+    used: Math.max(0, total - free),
+    percent: total ? Math.round(((total - free) / total) * 100) : 0
   };
-
-  req.on('close', () => {
-    closed = true;
-    signal.cancelled = true;
-  });
-
-  const startedAt = Date.now();
-  send({ type: 'start', drive, root, options: { depth, includeSystem } });
-
-  let lastProgress = 0;
-  const onProgress = (p) => {
-    const now = Date.now();
-    if (now - lastProgress < 150 && p.completed !== p.total) return;
-    lastProgress = now;
-    send({
-      type: 'progress',
-      total: p.total,
-      completed: p.completed || 0,
-      current: p.current || ''
-    });
-  };
-
-  try {
-    const items = await scanRoot(root, {
-      signal,
-      maxDepth: depth,
-      skipNames: includeSystem ? null : SYSTEM_SKIP,
-      onProgress
-    });
-
-    const groups = groupItems(items).map((g) => ({
-      id: g.id,
-      title: g.title,
-      icon: g.icon,
-      desc: g.desc,
-      size: g.size,
-      safeSize: g.safeSize,
-      count: g.count,
-      items: g.items.map((i) => plainNode(i))
-    }));
-
-    const totals = {
-      size: items.reduce((s, i) => s + i.size, 0),
-      safeSize: items.reduce((s, i) => s + (i.meta && i.meta.safety === 'safe' ? i.size : 0), 0),
-      items: items.length,
-      files: items.reduce((s, i) => s + (i.files || 0), 0),
-      errors: items.reduce((s, i) => s + (i.errors || 0), 0),
-      skipped: items.filter((i) => i.skipped).length
-    };
-
-    send({
-      type: 'done',
-      result: {
-        drive,
-        root,
-        startedAt: new Date(startedAt).toISOString(),
-        durationMs: Date.now() - startedAt,
-        options: { depth, includeSystem },
-        totals,
-        groups
-      }
-    });
-  } catch (err) {
-    if (err.code === 'CANCELLED') {
-      send({ type: 'cancelled' });
-    } else {
-      send({ type: 'error', message: err.message || 'Ошибка сканирования' });
-    }
-  } finally {
-    activeScan = null;
-    if (!closed) res.end();
-  }
 }
 
-function rootForDrive(driveParam) {
-  if (DEV_ROOT) return path.resolve(DEV_ROOT);
-  if (!driveParam || !/^[A-Za-z]$/.test(String(driveParam))) return null;
-  return String(driveParam).toUpperCase() + ':\\';
+async function resolveDrive(letter) {
+  if (DEV_ROOT) return devDrive();
+  return getDrive(letter);
 }
 
-async function handleAgentRequest(req, res) {
-  const body = await readBody(req);
-  if (body.confirm !== 'DELETE') {
-    return sendJson(res, 400, { ok: false, error: 'Нет подтверждения (confirm: DELETE)' });
-  }
-
-  const driveRoot = body.driveRoot || rootForDrive(body.drive);
-  if (!driveRoot) return sendJson(res, 400, { ok: false, error: 'Не указан диск' });
-
-  const incoming = Array.isArray(body.items) ? body.items : [];
-  if (!incoming.length) return sendJson(res, 400, { ok: false, error: 'Ничего не выбрано' });
-
-  const allowed = [];
-  const blocked = [];
-  for (const raw of incoming) {
-    const p = String(raw.path || '');
-    const reason = protectionReason(p, { driveRoot, appDir: APP_ROOT });
-    if (reason) {
-      blocked.push({ path: p, reason });
-      continue;
-    }
-    allowed.push({
-      path: p,
-      name: String(raw.name || path.basename(p)).slice(0, 300),
-      size: Number(raw.size) || 0,
-      note: String(raw.note || '').slice(0, 800)
-    });
-  }
-
-  if (!allowed.length) {
-    return sendJson(res, 400, { ok: false, error: 'Все пути защищены', blocked });
-  }
-
-  const request = await queue.createRequest({
-    paths: allowed,
-    mode: body.mode === 'permanent' ? 'permanent' : 'recycle',
-    driveRoot,
-    note: String(body.note || '').slice(0, 2000),
-    source: 'web'
-  });
-
-  // Make sure an agent is around; if not, start the built-in worker.
-  const status = await queue.readStatus();
-  let agentStarted = false;
-  if (!status.alive) {
-    try {
-      await startWorker(false);
-      agentStarted = true;
-    } catch {
-      // UI will still show the request as pending.
-    }
-  }
-
-  sendJson(res, 200, {
-    ok: true,
-    request: {
-      id: request.id,
-      status: request.status,
-      totalCount: request.totalCount,
-      totalSize: request.totalSize,
-      hasNotes: request.items.some((i) => i.note) || !!request.note
-    },
-    blocked,
-    agentStarted
-  });
-}
+/* ------------------------------ agent ------------------------------- */
 
 async function startWorker(elevated) {
   if (elevated) {
@@ -355,6 +163,200 @@ async function startWorker(elevated) {
   child.unref();
   return { ok: true, pid: child.pid };
 }
+
+async function ensureWorker() {
+  if (elevating) return { started: false, pendingElevation: true };
+  const status = await tasks.readStatus();
+  const admin = await isAdmin();
+
+  // An old worker may still run without administrator rights. If the server
+  // has them and the worker is idle, replace it so deletions do not fail.
+  if (status.alive && admin && !status.admin && status.state !== 'working' && status.pid) {
+    try {
+      process.kill(status.pid);
+      await new Promise((r) => setTimeout(r, 350));
+    } catch {
+      /* the worker may already be gone */
+    }
+  } else if (status.alive) {
+    return { started: false, status };
+  }
+
+  try {
+    const started = await startWorker(false);
+    return { started: true, status: started };
+  } catch {
+    return { started: false, status };
+  }
+}
+
+/* ------------------------------ tasks ------------------------------- */
+
+async function handleCreateTask(req, res) {
+  const body = await readBody(req);
+  const type = String(body.type || (body.payload && body.payload.type) || '').trim();
+  const payload = body.payload || body;
+
+  if (type === 'scan') {
+    const letter = String(payload.drive && payload.drive.letter ? payload.drive.letter : payload.drive || '').replace(':', '');
+    const drive = await resolveDrive(letter);
+    if (!drive) return sendJson(res, 400, { ok: false, error: 'Диск не найден' });
+    const root = DEV_ROOT ? path.resolve(DEV_ROOT) : drive.root;
+
+    try {
+      await fsp.access(root);
+    } catch {
+      return sendJson(res, 400, { ok: false, error: 'Нет доступа к диску' });
+    }
+
+    const task = await tasks.createTask('scan', {
+      drive,
+      root,
+      prompt: String(payload.prompt || '').slice(0, 4000),
+      maxDepth: clamp(payload.maxDepth, 3, 8, 6)
+    });
+    const worker = await ensureWorker();
+    return sendJson(res, 201, {
+      ok: true,
+      task: { id: task.id, type: task.type, status: task.status, progress: task.progress },
+      worker
+    });
+  }
+
+  if (type !== 'execute') {
+    return sendJson(res, 400, { ok: false, error: 'Неизвестный тип задачи' });
+  }
+
+  if (body.confirm !== 'DELETE') {
+    return sendJson(res, 400, { ok: false, error: 'Нет подтверждения (confirm: DELETE)' });
+  }
+
+  const action = ['delete', 'move', 'custom'].includes(payload.action) ? payload.action : 'delete';
+  const drive = payload.drive ? await resolveDrive(String(payload.drive.letter || payload.drive).replace(':', '')) : null;
+  const driveRoot = payload.driveRoot || (drive && drive.root) || undefined;
+
+  const incoming = Array.isArray(payload.items) ? payload.items : [];
+  if (!incoming.length) return sendJson(res, 400, { ok: false, error: 'Ничего не выбрано' });
+
+  const allowed = [];
+  const blocked = [];
+  for (const raw of incoming) {
+    const p = String(raw.path || '');
+    const reason = protectionReason(p, { driveRoot, appDir: APP_ROOT });
+    if (reason) {
+      blocked.push({ path: p, reason });
+      continue;
+    }
+    allowed.push({
+      path: p,
+      name: String(raw.name || path.basename(p)).slice(0, 300),
+      size: Number(raw.size) || 0,
+      group: String(raw.group || '').slice(0, 80),
+      note: String(raw.note || '').slice(0, 2000)
+    });
+  }
+
+  if (!allowed.length) {
+    return sendJson(res, 400, { ok: false, error: 'Все пути защищены', blocked });
+  }
+
+  const target = String(payload.target || '').slice(0, 1000);
+  if (action === 'move' && !target) {
+    return sendJson(res, 400, { ok: false, error: 'Не указана папка назначения' });
+  }
+
+  const task = await tasks.createTask('execute', {
+    action,
+    mode: payload.mode === 'permanent' ? 'permanent' : 'recycle',
+    drive: drive || payload.drive || null,
+    driveRoot,
+    target,
+    prompt: String(payload.prompt || '').slice(0, 6000),
+    items: allowed,
+    blocked
+  });
+  const worker = await ensureWorker();
+
+  return sendJson(res, 201, {
+    ok: true,
+    task: { id: task.id, type: task.type, status: task.status, progress: task.progress },
+    blocked,
+    worker
+  });
+}
+
+function publicTask(task) {
+  if (!task) return null;
+  return {
+    id: task.id,
+    type: task.type,
+    status: task.status,
+    createdAt: task.createdAt,
+    finishedAt: task.finishedAt,
+    progress: task.progress,
+    payload: task.payload,
+    result: task.result,
+    error: task.error,
+    log: (task.log || []).slice(-40)
+  };
+}
+
+async function handleTaskRoutes(req, res, url, pathname) {
+  if (pathname === '/api/tasks' && req.method === 'POST') {
+    return handleCreateTask(req, res);
+  }
+
+  if (pathname === '/api/tasks' && req.method === 'GET') {
+    const limit = clamp(url.searchParams.get('limit'), 1, 200, 30);
+    const list = await tasks.listTasks(limit);
+    return sendJson(res, 200, { ok: true, tasks: list.map((t) => ({ ...publicTask(t), result: undefined })) });
+  }
+
+  if (pathname === '/api/history' && req.method === 'GET') {
+    const limit = clamp(url.searchParams.get('limit'), 1, 200, 20);
+    const list = await tasks.listTasks(200);
+    const finished = list
+      .filter((t) => ['done', 'failed', 'needs_agent', 'cancelled'].includes(t.status))
+      .slice(0, limit)
+      .map(publicTask);
+    return sendJson(res, 200, { ok: true, tasks: finished });
+  }
+
+  const match = pathname.match(/^\/api\/tasks\/([0-9a-zA-Z-]+)$/);
+  if (match && req.method === 'GET') {
+    const task = await tasks.getTask(match[1]);
+    if (!task) return sendJson(res, 404, { ok: false, error: 'Задача не найдена' });
+    return sendJson(res, 200, { ok: true, task: publicTask(task) });
+  }
+
+  const cancel = pathname.match(/^\/api\/tasks\/([0-9a-zA-Z-]+)\/cancel$/);
+  if (cancel && req.method === 'POST') {
+    const task = await tasks.cancelTask(cancel[1]);
+    if (!task) return sendJson(res, 404, { ok: false, error: 'Задача не найдена' });
+    return sendJson(res, 200, { ok: true, task: publicTask(task) });
+  }
+
+  const result = pathname.match(/^\/api\/tasks\/([0-9a-zA-Z-]+)\/result$/);
+  if (result && req.method === 'POST') {
+    // Used by external AI agents to close a task they handled themselves.
+    const body = await readBody(req);
+    if (!['done', 'failed', 'needs_agent'].includes(body.status)) {
+      return sendJson(res, 400, { ok: false, error: 'Некорректный статус' });
+    }
+    const updated = await tasks.finishTask(result[1], {
+      status: body.status,
+      result: body.result || null,
+      error: body.error || null,
+      message: body.message || ''
+    });
+    if (!updated) return sendJson(res, 404, { ok: false, error: 'Задача не найдена' });
+    return sendJson(res, 200, { ok: true, task: publicTask(updated) });
+  }
+
+  return false;
+}
+
+/* ---------------------------- elevation ----------------------------- */
 
 function findFreePort(start) {
   return new Promise((resolve) => {
@@ -389,20 +391,24 @@ function probe(port) {
   });
 }
 
-async function elevateServer(res) {
-  if (await isAdmin()) return sendJson(res, 200, { ok: true, already: true });
-
+async function spawnElevated(extraArgs) {
   const port = await findFreePort(actualPort + 1);
-  if (!port) return sendJson(res, 500, { ok: false, error: 'Нет свободного порта' });
-
+  if (!port) return null;
+  const argLine = [`"${SERVER_FILE}"`, '--port', String(port), '--elevated', ...extraArgs].join(' ');
   const ps =
     `Start-Process -FilePath ${psQuote(process.execPath)} ` +
-    `-ArgumentList ${psQuote(`"${SERVER_FILE}" --port ${port} --elevated`)} ` +
+    `-ArgumentList ${psQuote(argLine)} ` +
     `-WorkingDirectory ${psQuote(APP_ROOT)} -Verb RunAs`;
-
   await new Promise((resolve) => {
     execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true }, () => resolve());
   });
+  return port;
+}
+
+async function elevateServer(res) {
+  if (await isAdmin()) return sendJson(res, 200, { ok: true, already: true });
+  const port = await spawnElevated(['--open']);
+  if (!port) return sendJson(res, 500, { ok: false, error: 'Нет свободного порта' });
 
   for (let i = 0; i < 40; i++) {
     if (await probe(port)) {
@@ -412,44 +418,42 @@ async function elevateServer(res) {
     }
     await new Promise((r) => setTimeout(r, 500));
   }
-
   sendJson(res, 200, { ok: false, error: 'UAC отменён или окно закрыто' });
 }
 
-async function devDrive() {
-  const root = path.resolve(DEV_ROOT);
-  let total = 0;
-  let free = 0;
-  try {
-    const st = await fsp.statfs(root);
-    total = st.blocks * st.bsize;
-    free = st.bavail * st.bsize;
-  } catch {
-    /* keep zeroes */
+async function autoElevateIfNeeded() {
+  if (NO_ELEVATE || ELEVATED_FLAG || process.platform !== 'win32') return false;
+  if (await isAdmin()) return false;
+
+  console.log('[cleaner-ai] запускаю второй экземпляр с правами администратора (UAC)…');
+  const port = await spawnElevated(['--open']);
+  if (!port) return false;
+
+  for (let i = 0; i < 30; i++) {
+    if (await probe(port)) {
+      console.log(`[cleaner-ai] администратор: http://${HOST}:${port}`);
+      setTimeout(() => process.exit(0), 700);
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 500));
   }
-  return {
-    letter: 'T',
-    root,
-    label: 'TEST',
-    type: 'fixed',
-    total,
-    free,
-    used: Math.max(0, total - free),
-    percent: total ? Math.round(((total - free) / total) * 100) : 0
-  };
+
+  console.log('[cleaner-ai] UAC не подтверждён — продолжаю с обычными правами');
+  return false;
 }
+
+/* ------------------------------ routing ----------------------------- */
 
 async function handleRequest(req, res) {
   const url = new URL(req.url, `http://${HOST}:${actualPort}`);
   const pathname = decodeURIComponent(url.pathname);
 
   try {
-    // ---------------- API -------------------------------------------------
     if (pathname === '/api/status') {
       const [drives, admin, agent] = await Promise.all([
         DEV_ROOT ? devDrive().then((d) => [d]) : listDrives(url.searchParams.has('refresh')),
         isAdmin(),
-        queue.readStatus()
+        tasks.readStatus()
       ]);
       return sendJson(res, 200, {
         app: 'cleaner-ai',
@@ -457,47 +461,28 @@ async function handleRequest(req, res) {
         platform: process.platform,
         admin,
         elevatedInstance: ELEVATED_FLAG,
+        autoElevate: !NO_ELEVATE,
         port: actualPort,
         drives,
         agent,
+        elevating,
         devMode: !!DEV_ROOT,
         actions: system.listActions()
       });
     }
 
-    if (pathname === '/api/scan') {
-      return handleScan(req, res, url);
-    }
-
-    if (pathname === '/api/scan/cancel' && req.method === 'POST') {
-      if (activeScan) activeScan.cancelled = true;
-      return sendJson(res, 200, { ok: true });
-    }
-
-    if (pathname === '/api/expand' && req.method === 'GET') {
-      const p = url.searchParams.get('path');
-      const drive = await getDrive(url.searchParams.get('drive'));
-      const driveRoot = DEV_ROOT || (drive && drive.root);
-      if (!p) return sendJson(res, 400, { ok: false, error: 'Нет пути' });
-      const reason = protectionReason(p, { driveRoot, appDir: APP_ROOT });
-      if (reason && reason !== 'Защищённый системный путь') {
-        return sendJson(res, 400, { ok: false, error: reason });
-      }
-      const children = await expandDir(p, {});
-      return sendJson(res, 200, { ok: true, children: children.map((c) => plainNode(c)) });
-    }
-
-    if (pathname === '/api/agent/request' && req.method === 'POST') {
-      return handleAgentRequest(req, res);
+    if (pathname.startsWith('/api/tasks') || pathname === '/api/history') {
+      const handled = await handleTaskRoutes(req, res, url, pathname);
+      if (handled !== false) return;
     }
 
     if (pathname === '/api/agent/status') {
-      return sendJson(res, 200, await queue.readStatus());
+      return sendJson(res, 200, await tasks.readStatus());
     }
 
     if (pathname === '/api/agent/start' && req.method === 'POST') {
       const body = await readBody(req);
-      const status = await queue.readStatus();
+      const status = await tasks.readStatus();
       if (status.alive && !body.elevated) {
         return sendJson(res, 200, { ok: true, already: true, status });
       }
@@ -505,40 +490,30 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, { ok: true, ...started });
     }
 
-    if (pathname === '/api/agent/requests' && req.method === 'GET') {
-      const limit = clamp(url.searchParams.get('limit'), 1, 200, 50);
-      return sendJson(res, 200, { ok: true, requests: await queue.listRequests(limit) });
-    }
-
-    const reqMatch = pathname.match(/^\/api\/agent\/requests\/([0-9a-zA-Z-]+)$/);
-    if (reqMatch && req.method === 'GET') {
-      const r = await queue.getRequest(reqMatch[1]);
-      if (!r) return sendJson(res, 404, { ok: false, error: 'Заявка не найдена' });
-      return sendJson(res, 200, { ok: true, request: r });
-    }
-
-    const resultMatch = pathname.match(/^\/api\/agent\/requests\/([0-9a-zA-Z-]+)\/result$/);
-    if (resultMatch && req.method === 'POST') {
-      const body = await readBody(req);
-      if (!['done', 'failed', 'needs_agent'].includes(body.status)) {
-        return sendJson(res, 400, { ok: false, error: 'Некорректный статус' });
-      }
-      const updated = await queue.finishRequest(resultMatch[1], {
-        status: body.status,
-        result: body.result || null,
-        error: body.error || null
+    if (pathname === '/api/expand' && req.method === 'GET') {
+      const p = url.searchParams.get('path');
+      const drive = await resolveDrive(url.searchParams.get('drive'));
+      const driveRoot = DEV_ROOT || (drive && drive.root);
+      if (!p) return sendJson(res, 400, { ok: false, error: 'Нет пути' });
+      const reason = protectionReason(p, { driveRoot, appDir: APP_ROOT });
+      if (reason) return sendJson(res, 400, { ok: false, error: reason });
+      const children = await expandDir(p, {});
+      return sendJson(res, 200, {
+        ok: true,
+        children: children.map((c) => ({
+          name: c.name,
+          path: c.path,
+          kind: c.kind,
+          size: c.size,
+          files: c.files,
+          children: (c.children || []).map((x) => ({
+            name: x.name,
+            path: x.path,
+            kind: x.kind,
+            size: x.size
+          }))
+        }))
       });
-      if (!updated) return sendJson(res, 404, { ok: false, error: 'Заявка не найдена' });
-      return sendJson(res, 200, { ok: true, request: updated });
-    }
-
-    if (pathname === '/api/history') {
-      const limit = clamp(url.searchParams.get('limit'), 1, 200, 30);
-      const all = await queue.listRequests(200);
-      const finished = all
-        .filter((r) => ['done', 'failed', 'needs_agent'].includes(r.status))
-        .slice(0, limit);
-      return sendJson(res, 200, { ok: true, requests: finished });
     }
 
     if (pathname.startsWith('/api/system/') && req.method === 'POST') {
@@ -594,12 +569,23 @@ function listen(attempt = 0) {
     const admin = await isAdmin();
     console.log(`[cleaner-ai] v${VERSION} → http://${HOST}:${actualPort}`);
     console.log(`[cleaner-ai] права: ${admin ? 'администратор' : 'обычные'}${ELEVATED_FLAG ? ' (elevated)' : ''}`);
+
     if (argv.includes('--open')) {
       execFile('cmd', ['/c', 'start', '', `http://${HOST}:${actualPort}`], { windowsHide: true }, () => {});
     }
-    // Auto-start the agent so the UI always has somebody to receive requests.
-    const st = await queue.readStatus();
-    if (!st.alive) startWorker(false).catch(() => {});
+
+    // Default: start with administrator rights. UAC is requested once; if it
+    // is declined, the app continues normally. The elevated instance starts
+    // its own agent, so the worker is not launched before this decision.
+    const needsElevation = !NO_ELEVATE && !ELEVATED_FLAG && process.platform === 'win32' && !admin;
+    if (needsElevation) {
+      elevating = true;
+      const elevatedOk = await autoElevateIfNeeded().catch(() => false);
+      elevating = false;
+      if (!elevatedOk) ensureWorker().catch(() => {});
+    } else {
+      ensureWorker().catch(() => {});
+    }
   });
 }
 

@@ -351,6 +351,13 @@ function groupItems(items) {
 
 module.exports = {
   CATEGORIES,
+  AI_EXT,
+  INSTALLER_EXT,
+  MEDIA_EXT,
+  ARCHIVE_EXT,
+  CACHE_SEGMENTS,
+  GAME_NAMES,
+  AI_NAMES,
   classify,
   flagFor,
   groupTitle,

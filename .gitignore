@@ -1,6 +1,7 @@
 # runtime data of the local agent queue
 app/data/
 data/
+app/data-dev.*
 
 # logs and local run artifacts
 *.log

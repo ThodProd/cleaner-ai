@@ -1,8 +1,8 @@
 {
   "name": "cleaner-ai",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "CleanerAI — визуальный сканер дисков и безопасная чистка с агентом удаления",
+  "description": "CleanerAI — визуальная надстройка над агентом для умной чистки диска",
   "main": "app/server.js",
   "repository": {
     "type": "git",
@@ -15,6 +15,7 @@
   "scripts": {
     "start": "node app/server.js --open",
     "start:admin": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-admin.ps1",
+    "start:no-admin": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-no-admin.ps1",
     "agent": "node app/agent-worker.js",
     "test": "node --test test/"
   },
@@ -27,6 +28,7 @@
     "disk-space",
     "windows",
     "agent",
+    "ai-agent",
     "local-first"
   ],
   "license": "MIT"
