@@ -143,11 +143,6 @@ JSON-файлы в `app/data/`.
   - возвращает `moved`, `failed`, `movedBytes`, `target`, `blocked`,
     `results`.
 
-### `app/lib/agent-queue.js`
-
-Старая очередь заявок (`app/data/queue/`) сохранена для совместимости и
-тестов. Сервер и UI её больше не используют: актуальный протокол — задачи.
-
 ### `app/lib/system.js`
 
 Быстрые действия Windows: корзина, Temp, отключение гибернации, кэш Windows
@@ -274,7 +269,6 @@ HTTP-сервер на стандартном `http`, без фреймворк�
 - `move.test.js` — перенос папок и файлов, запрет переноса внутрь себя,
   защищённые пути.
 - `tasks.test.js` — жизненный цикл задачи, отмена, heartbeat.
-- `queue.test.js` — старая очередь заявок (совместимость).
 
 CI: GitHub Actions, `windows-latest`, Node 20, `npm test`.
 

@@ -107,7 +107,7 @@ app/
     win.js             PowerShell, проверка прав
     drives.js          список дисков
   public/              index.html, app.js, style.css
-scripts/               start.cmd (UAC), start-no-admin.cmd (отладка), агент
+scripts/               start.cmd (UAC), start-no-admin.cmd (отладка)
 test/                  node:test
 docs/                  ARCHITECTURE.md
 AGENTS.md              протокол задач и правила для ИИ-агента
