@@ -37,7 +37,7 @@
       <span>Сканировать диск</span>
     </button>
     <div class="prompt-global">
-      <label for="globalPrompt">Общий промпт агенту <span class="muted">— необязательно</span></label>
+      <label for="globalPrompt">Промпт агенту для определённого поиска или задачи <span class="muted">— необязательно</span></label>
       <textarea id="globalPrompt" rows="2" placeholder="Например: ищи то, что можно скачать заново; игры, исходники и личные фото не трогать"></textarea>
     </div>
   </section>
@@ -110,10 +110,12 @@
     <span id="selCount">0 пунктов</span>
   </div>
   <div class="sel-prompts" id="selPrompts"></div>
+  <label class="apply-prompt" title="Если написать здесь задачу, кнопка «Применить» выполнит её, а не удалит выбранное">
+    <span>Промпт к «Применить»</span>
+    <textarea id="applyPrompt" rows="1" placeholder="Например: объедини эти две папки в одну или удали только лишнее"></textarea>
+  </label>
   <div class="action-buttons">
-    <button id="deleteBtn" class="danger" disabled>Удалить</button>
-    <button id="moveBtn" class="primary" disabled>Переместить</button>
-    <button id="customBtn" class="ghost" disabled>Своя задача</button>
+    <button id="applyBtn" class="primary" disabled>Применить</button>
   </div>
 </footer>
 

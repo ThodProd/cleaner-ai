@@ -8,6 +8,9 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
+const DEFAULT_APPLY_PROMPT = 'Удалить выделенное';
+const DEFAULT_SCAN_PROMPT = 'Необходимо почистить диск от мусора';
+
 const state = {
   status: null,
   drives: [],
@@ -21,7 +24,8 @@ const state = {
   expanded: new Set(),
   removed: new Map(), // path -> 'удалено' | 'перемещено'
   filter: '',
-  globalPrompt: localStorage.getItem('cleaner-ai-prompt') || '',
+  globalPrompt: localStorage.getItem('cleaner-ai-prompt') || DEFAULT_SCAN_PROMPT,
+  applyPrompt: localStorage.getItem('cleaner-ai-apply-prompt') || DEFAULT_APPLY_PROMPT,
   agent: null,
   task: null, // active or last task shown in the agent panel
   poll: null,
@@ -456,6 +460,11 @@ function groupPrompt(groupId) {
   return (state.groupPrompts.get(groupId) || '').trim();
 }
 
+function isDefaultApplyPrompt(text) {
+  const value = String(text || '').trim().toLowerCase();
+  return !value || value === DEFAULT_APPLY_PROMPT.toLowerCase();
+}
+
 function effectiveNote(sel) {
   return (sel.note || '').trim() || groupPrompt(sel.group);
 }
@@ -622,62 +631,75 @@ function updateBottom() {
 
   const ownPrompts = items.filter((i) => (i.note || '').trim()).length;
   const groups = new Set(items.map((i) => i.group).filter((id) => groupPrompt(id)));
+  const taskPrompt = state.applyPrompt.trim();
+  const defaultPrompt = isDefaultApplyPrompt(taskPrompt);
   const bits = [];
-  if (ownPrompts) bits.push(`промптов к пунктам: ${ownPrompts}`);
-  if (groups.size) bits.push(`разделов с промптом: ${groups.size}`);
-  $('#selPrompts').textContent = bits.join(' · ');
+  if (ownPrompts) bits.push(`промптов к пунктам: ${ownPrompts} (важнее общего)`);
+  if (groups.size) bits.push(`разделов с промптом: ${groups.size} (важнее общего)`);
+  if (!defaultPrompt) bits.push('своя задача из промпта');
+  $('#selPrompts').textContent = bits.length
+    ? bits.join(' · ')
+    : items.length
+      ? 'по умолчанию — удалить выбранное'
+      : '';
 
   const running = state.task && isRunning(state.task.status);
   const disabled = !items.length || running;
-  $('#deleteBtn').disabled = disabled;
-  $('#moveBtn').disabled = disabled;
-  $('#customBtn').disabled = disabled;
+  const hasPrompts = !defaultPrompt || items.some((i) => (i.note || '').trim() || groupPrompt(i.group));
+  const apply = $('#applyBtn');
+  apply.disabled = disabled;
+  apply.className = hasPrompts ? 'primary' : 'danger';
+  apply.title = !defaultPrompt
+    ? 'Агент выполнит задачу из промпта, а не удалит выбранное'
+    : hasPrompts
+      ? 'Агент прочитает промпты и выполнит написанное'
+      : 'Промптов нет — агент удалит выбранное';
 
   $('#bottomBar').classList.toggle('hidden', !state.result && !items.length);
 }
 
-/* ------------------------------ action modal ------------------------------ */
+/* ------------------------------ apply modal ------------------------------ */
 
-function openActionModal(action) {
+function openApplyModal() {
   const items = [...state.selection.values()].map((i) => ({ ...i, note: effectiveNote(i) }));
   if (!items.length) return;
   const total = items.reduce((s, i) => s + i.size, 0);
+  const taskPrompt = state.applyPrompt.trim();
+  const defaultPrompt = isDefaultApplyPrompt(taskPrompt);
+  const itemPrompts = items.some((i) => (i.note || '').trim());
+  const hasPrompts = !defaultPrompt || itemPrompts;
 
-  const titles = {
-    delete: 'Передать агенту на удаление?',
-    move: 'Переместить выбранное агентом?',
-    custom: 'Своя задача для агента'
-  };
-  const infos = {
-    delete: 'Агент удалит выбранные пункты. С промптами он сначала уточнит, что именно убрать, и не будет действовать вслепую.',
-    move: 'Агент перенесёт выбранные пункты в одну папку. Пути проверяются на защиту и вложенность.',
-    custom: 'Опишите задачу словами: удалить часть, переместить, разобрать папку, оставить исходники. Агент выполнит её и вернёт отчёт.'
-  };
-  const confirmLabel = action === 'custom' ? 'Создать задачу' : 'Передать агенту';
+  const title = itemPrompts
+    ? 'Применить: у пунктов свой промпт?'
+    : !defaultPrompt
+      ? 'Выполнить задачу из промпта?'
+      : 'Удалить выбранное?';
+  const info = itemPrompts && defaultPrompt
+    ? 'У выбранных пунктов есть свои промпты — они важнее общего. По каждому такому пункту агент выполнит написанное; остальные пункты будут удалены.'
+    : itemPrompts
+      ? 'Промпты пунктов важнее общего. Для пунктов со своим промптом агент выполнит именно его, для остальных — общий промпт.'
+      : !defaultPrompt
+        ? 'Агент прочитает промпт и выполнит написанное: объединит папки, переместит или удалит только лишнее. Выбранное не будет удалено вслепую.'
+        : 'Промпт по умолчанию — «Удалить выделенное». Агент удалит выбранные пункты, по умолчанию в корзину.';
+  const confirmLabel = 'Применить';
 
-  const extra =
-    action === 'delete'
-      ? `<div class="mode-row">
-          <label><input type="radio" name="mode" value="recycle" checked> В корзину (можно восстановить)</label>
-          <label><input type="radio" name="mode" value="permanent"> Удалить навсегда</label>
-        </div>`
-      : action === 'move'
-        ? `<label class="confirm-label">Папка назначения
-            <input id="moveTarget" autocomplete="off" placeholder="D:\\Sorted" value="${esc((state.drive && state.drive.root ? state.drive.root : 'D:\\') + 'Sorted')}">
-          </label>`
-        : `<label class="confirm-label">Задача агенту
-            <textarea class="comment" id="customPrompt" rows="3" placeholder="Например: оставь исходники, удали только node_modules и build; или собери все установщики в D:\\Installers">${esc(state.globalPrompt)}</textarea>
-          </label>`;
+  const extra = hasPrompts
+    ? `${!defaultPrompt ? `<div class="handoff-prompt">${esc(taskPrompt)}</div>` : ''}
+       <div class="warn-box">${itemPrompts ? 'Промпт пункта важнее общего. ' : ''}Агент выполнит написанное, а не удалит вслепую. Если нужен ИИ-агент, откроется блок передачи задачи.</div>`
+    : `<div class="mode-row">
+        <label><input type="radio" name="mode" value="recycle" checked> В корзину (можно восстановить)</label>
+        <label><input type="radio" name="mode" value="permanent"> Удалить навсегда</label>
+      </div>`;
 
   const modal = document.createElement('div');
   modal.className = 'modal-back';
   modal.innerHTML = `<div class="modal">
     <div class="modal-head">
-      <h2>${titles[action]}</h2>
+      <h2>${title}</h2>
       <button class="close-x" data-close>×</button>
     </div>
     <div class="modal-body">
-      <div class="info-box">${infos[action]}</div>
+      <div class="info-box">${info}</div>
       <div class="sum-list">
         ${items.map((i) => `<div class="sum-item">
           <span class="p">${esc(i.path)}${i.note ? `<div class="sum-note">✎ ${esc(i.note)}</div>` : ''}</span>
@@ -685,9 +707,6 @@ function openActionModal(action) {
         </div>`).join('')}
       </div>
       ${extra}
-      <label class="confirm-label">Комментарий / промпт к задаче (необязательно)
-        <textarea class="comment" id="modalComment" rows="2" placeholder="Например: не трогать сохранения; удалить только пересоздаваемое">${esc(state.globalPrompt)}</textarea>
-      </label>
       <label class="confirm-label">Напишите <b>УДАЛИТЬ</b>, чтобы подтвердить
         <input id="confirmInput" autocomplete="off" placeholder="УДАЛИТЬ">
       </label>
@@ -695,7 +714,7 @@ function openActionModal(action) {
     </div>
     <div class="modal-foot">
       <button data-close>Отмена</button>
-      <button class="danger" id="confirmGo" disabled>${confirmLabel}</button>
+      <button class="${hasPrompts ? 'primary' : 'danger'}" id="confirmGo" disabled>${confirmLabel}</button>
     </div>
   </div>`;
 
@@ -715,14 +734,7 @@ function openActionModal(action) {
 
   go.addEventListener('click', async () => {
     if (go.disabled) return;
-    const comment = modal.querySelector('#modalComment').value.trim();
-    const mode = action === 'delete' ? modal.querySelector('input[name=mode]:checked').value : 'recycle';
-    const target = action === 'move' ? modal.querySelector('#moveTarget').value.trim() : '';
-    const custom = action === 'custom' ? modal.querySelector('#customPrompt').value.trim() : '';
-    const prompt = [custom, comment].filter(Boolean).join('\n');
-
-    if (action === 'move' && !target) return toast('Укажите папку назначения', true);
-    if (action === 'custom' && !prompt) return toast('Опишите задачу агенту', true);
+    const mode = hasPrompts ? 'recycle' : modal.querySelector('input[name=mode]:checked').value;
 
     go.disabled = true;
     go.textContent = 'Передаю…';
@@ -733,10 +745,13 @@ function openActionModal(action) {
           type: 'execute',
           confirm: 'DELETE',
           payload: {
-            action,
+            action: hasPrompts ? 'custom' : 'delete',
             mode,
-            target,
-            prompt,
+            prompt: defaultPrompt
+              ? itemPrompts
+                ? DEFAULT_APPLY_PROMPT
+                : ''
+              : taskPrompt,
             drive: state.drive,
             driveRoot: state.drive ? state.drive.root : undefined,
             items
@@ -764,18 +779,27 @@ function openActionModal(action) {
 
 function taskText(task) {
   const p = task.payload || {};
+  const itemNotes = (p.items || []).filter((i) => (i.note || '').trim());
+  const rest = (p.items || []).filter((i) => !(i.note || '').trim());
   const lines = [`Задача CleanerAI #${task.id}`, `Тип: ${task.type === 'scan' ? 'сканирование' : 'выполнение'}`];
+  lines.push(
+    '',
+    'Правило приоритета: промпт пункта важнее общего промпта.',
+    'Если у пункта есть свой промпт, выполни его — даже если общий промпт говорит удалить.'
+  );
   if (p.action) lines.push(`Действие: ${p.action}`);
-  if (p.prompt) lines.push(`Промпт: ${p.prompt}`);
-  if (p.target) lines.push(`Куда: ${p.target}`);
-  if (p.mode) lines.push(`Режим: ${p.mode === 'permanent' ? 'навсегда' : 'в корзину'}`);
-  if (p.items && p.items.length) {
-    lines.push('', 'Пункты:');
-    p.items.forEach((i) => {
+  if (itemNotes.length) {
+    lines.push('', 'Пункты с промптом (высший приоритет):');
+    itemNotes.forEach((i) => {
       lines.push(`- ${i.path} (${fmtBytes(i.size)})`);
-      if (i.note) lines.push(`  промпт: ${i.note}`);
+      lines.push(`  ПРОМПТ ПУНКТА: ${i.note}`);
     });
   }
+  if (rest.length) {
+    lines.push('', 'Пункты без своего промпта:');
+    rest.forEach((i) => lines.push(`- ${i.path} (${fmtBytes(i.size)})`));
+  }
+  lines.push('', 'Общий промпт: ' + (p.prompt || 'удалить выделенное (по умолчанию)'));
   lines.push('', 'Прочитай AGENTS.md, выполни задачу и закрой её через POST /api/tasks/' + task.id + '/result');
   return lines.join('\n');
 }
@@ -783,7 +807,16 @@ function taskText(task) {
 function showHandoff(task) {
   state.handoff = task;
   const p = task.payload || {};
-  $('#handoffBody').innerHTML = `<div class="handoff-prompt">${esc(p.prompt || 'Без текстового промпта')}</div>
+  const itemNotes = (p.items || []).filter((i) => (i.note || '').trim());
+  const parts = [];
+  if (itemNotes.length) {
+    parts.push(
+      'Промпты пунктов (важнее общего):\n' +
+        itemNotes.map((i) => `✎ ${i.path}\n${i.note}`).join('\n\n')
+    );
+  }
+  parts.push('Общий промпт: ' + (p.prompt || (task.result && task.result.prompt) || 'удалить выделенное (по умолчанию)'));
+  $('#handoffBody').innerHTML = `<div class="handoff-prompt">${esc(parts.join('\n\n'))}</div>
     <div class="muted">Пунктов: ${(p.items || []).length} · ${fmtBytes((p.items || []).reduce((s, i) => s + (i.size || 0), 0))}</div>`;
   $('#handoff').classList.remove('hidden');
   $('#handoff').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -960,6 +993,13 @@ function bindEvents() {
     localStorage.setItem('cleaner-ai-prompt', state.globalPrompt);
   });
 
+  $('#applyPrompt').value = state.applyPrompt;
+  $('#applyPrompt').addEventListener('input', (e) => {
+    state.applyPrompt = e.target.value;
+    localStorage.setItem('cleaner-ai-apply-prompt', state.applyPrompt);
+    updateBottom();
+  });
+
   $('#search').addEventListener('input', (e) => {
     state.filter = e.target.value.trim();
     renderGroups();
@@ -970,9 +1010,7 @@ function bindEvents() {
     if (btn) applyPreset(btn.dataset.preset);
   });
 
-  $('#deleteBtn').addEventListener('click', () => openActionModal('delete'));
-  $('#moveBtn').addEventListener('click', () => openActionModal('move'));
-  $('#customBtn').addEventListener('click', () => openActionModal('custom'));
+  $('#applyBtn').addEventListener('click', openApplyModal);
 
   $('#elevateBtn').addEventListener('click', async () => {
     try {

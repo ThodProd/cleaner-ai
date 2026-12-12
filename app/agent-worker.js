@@ -146,16 +146,28 @@ async function runExecute(task) {
 
   if (!paths.length) throw new Error('Ничего не выбрано');
 
-  if (action === 'custom' || action === 'ai') {
+  // Any prompt means the agent must read it first. The built-in worker cannot
+  // reason about free text, so it hands the task to an external AI agent
+  // instead of deleting or moving blindly.
+  const notes = items.map((i) => String(i.note || '').trim()).filter(Boolean);
+  const instructions = [...notes, prompt].filter(Boolean);
+
+  if (action === 'custom' || action === 'ai' || instructions.length) {
+    const headline = instructions.join(' · ');
     return {
       status: 'needs_agent',
       result: {
         handedToAgent: true,
-        prompt,
+        priority: notes.length ? 'item-note' : 'global',
+        prompt: instructions.join('\n'),
         items,
-        message: 'Задача с произвольным промптом передана внешнему ИИ-агенту'
+        message: instructions.length
+          ? 'Задача с промптом передана внешнему ИИ-агенту'
+          : 'Задача передана внешнему ИИ-агенту'
       },
-      message: prompt ? 'Передаю задачу ИИ-агенту: ' + prompt : 'Нужен ИИ-агент для этой задачи'
+      message: instructions.length
+        ? 'Передаю задачу ИИ-агенту: ' + (headline.length > 160 ? headline.slice(0, 157) + '…' : headline)
+        : 'Нужен ИИ-агент для этой задачи'
     };
   }
 
